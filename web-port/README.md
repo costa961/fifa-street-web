@@ -1,0 +1,62 @@
+# FIFA Street in the browser
+
+The recompiled game of this repository, built for WebAssembly and WebGPU. It runs in Chrome or Edge,
+from **your own** extracted Xbox 360 disc: nothing of the game is in this folder, and the module you
+build contains code derived from your copy, so keep it to yourself.
+
+## Play
+
+Needs Docker with Compose (about 15 GB free) and the extracted game folder (the one with `default.xex`).
+
+```bash
+cd web-port
+cp .env.example .env       # then set FIFA_GAME in it to the game folder
+docker compose up -d       # http://localhost:8080
+docker compose down        # stops it; the build stays
+```
+
+The first `up` builds the game from your copy, which takes a long time; `docker compose logs -f build`
+shows how far it is. Later ones only check that it is up to date. After changing the page or the server,
+`docker compose up -d --build`. `docker compose down -v` also deletes the build.
+
+The page answers only on this computer, since it serves your game's files. Saves stay in the browser
+(Export / Import saves on the start screen), under the address and port used.
+
+| Service | Image | What it does |
+| --- | --- | --- |
+| `build` | `fifastreet-build` | `tools/make.sh`: code generator, your XEX files -> C++, decoders, module. Ends when done |
+| `play` | `fifastreet-play` | The page and `tools/serve.mjs`. Has nothing of the game inside |
+
+The module and everything derived from your disc is in the `fifastreet-work` volume.
+
+Keyboard: WASD left stick, Enter or Space = A, K = B, J = X, I = Y, Esc = Start, F full screen.
+
+On a laptop's integrated Radeon 860M: 60 fps in menus, 40 to 48 in a match at 720p, 21 to 25 at 1080p.
+
+Known problems: short gaps in the sound during a match when the machine is busy; now and then the whole
+crowd is black for a match; online play is not connected.
+
+## Finding rendering problems
+
+Page parameters, for the browser's console:
+
+- `?debug=1`: `gameLog` (the log), `gameShaders` (WGSL by name), `gameExecutor`.
+  `gameExecutor.probe('58d073', 'vec4f(r[1].xyz, 1.0)')` replaces what the pixel shaders of that hash
+  write while the game runs; an empty string puts them back.
+- `?probe=HASH:EXPRESSION`: the same from the start (URL-encoded, repeatable).
+- `?env=CRASH_GPU_TRACE_SWAP=4650`: logs every draw of that frame. `?arg=--log=info`: the kernel's log.
+
+## How it fits together
+
+| Part | Where |
+| --- | --- |
+| Guest code: ReXGlue's generator, then `tools/fix_generated.py` | Docker volume, `/work/recomp` |
+| Kernel, files, sound decoding: ReXGlue with `patches/rexglue-web.patch` | `/work/rexweb` |
+| Start-up, sound ring, controllers, GPU glue | `runtime/` |
+| Xenos renderer recording WebGPU commands | `renderer/` (see its README for origin and licence) |
+| Page: worker pool, WASI, WebGPU executor, input, saves | `web/src/` |
+
+- Guest addresses are linear-memory addresses. The runtime's own data stays below 0x20000000.
+- Guest threads and fibers are Web Workers from a pool of 96.
+- `tools/run-node.mjs` boots the module without a page; `tools/shot.mjs` drives the page in headless
+  Chromium and takes screenshots. `FIFA_PRESS="12:A,15:START"` presses buttons at those seconds.

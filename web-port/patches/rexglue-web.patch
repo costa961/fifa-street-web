@@ -1,0 +1,1260 @@
+diff --git a/include/rex/chrono/chrono.h b/include/rex/chrono/chrono.h
+index d876846a..c35f37d1 100644
+--- a/include/rex/chrono/chrono.h
++++ b/include/rex/chrono/chrono.h
+@@ -116,8 +116,8 @@ using XSystemClock = detail::NtSystemClock<detail::Domain::Guest>;
+ 
+ namespace std::chrono {
+ 
+-#ifdef __APPLE__
+-// Apple libc++ does not expose clock_time_conversion or clock_cast.
++#if defined(__APPLE__) || defined(__wasi__)
++// libc++ (Apple, wasi-sdk) does not expose clock_time_conversion or clock_cast.
+ template <class, class>
+ struct clock_time_conversion {};
+ 
+diff --git a/include/rex/platform.h b/include/rex/platform.h
+index e90418db..8ff2cf71 100644
+--- a/include/rex/platform.h
++++ b/include/rex/platform.h
+@@ -35,6 +35,10 @@
+ #elif defined(__ANDROID__)
+ #define REX_PLATFORM_ANDROID 1
+ #define REX_PLATFORM_LINUX 1
++#elif defined(__wasi__)
++// WebAssembly (wasi-libc, wasi threads): the POSIX sources, with its own files where they differ.
++#define REX_PLATFORM_WASM 1
++#define REX_PLATFORM_LINUX 1
+ #elif defined(__gnu_linux__)
+ #define REX_PLATFORM_GNU_LINUX 1
+ #define REX_PLATFORM_LINUX 1
+@@ -44,6 +48,9 @@
+ 
+ // Ensure all platform macros are always defined (0 when inactive)
+ // so they can be used in static_assert and regular expressions.
++#ifndef REX_PLATFORM_WASM
++#define REX_PLATFORM_WASM 0
++#endif
+ #ifndef REX_PLATFORM_MAC
+ #define REX_PLATFORM_MAC 0
+ #endif
+@@ -78,6 +85,8 @@
+ #define REX_ARCH_AMD64 1
+ #elif defined(_M_ARM64) || defined(__aarch64__)
+ #define REX_ARCH_ARM64 1
++#elif defined(__wasm__)
++#define REX_ARCH_WASM 1
+ #elif defined(_M_IX86) || defined(__i386__) || defined(_M_ARM) || defined(__arm__)
+ #error Rex is not supported on 32-bit platforms.
+ #elif defined(_M_PPC) || defined(__powerpc__)
+diff --git a/include/rex/platform/fpscr.h b/include/rex/platform/fpscr.h
+index c2c4fd45..1707b098 100644
+--- a/include/rex/platform/fpscr.h
++++ b/include/rex/platform/fpscr.h
+@@ -82,6 +82,23 @@ struct FPSCRPlatform {
+   }
+ };
+ 
++#elif defined(__wasm__)
++
++// WebAssembly has no floating-point control register: it always rounds to nearest and keeps
++// denormals. The guest's mode is remembered per thread, so mffs reads back what mtfsf wrote.
++struct FPSCRPlatform {
++  static constexpr size_t RoundShift = 13;
++  static constexpr size_t RoundMaskVal = 3 << RoundShift;
++  static constexpr size_t FlushMask = 0x8040;
++  static constexpr u32 ExceptionMask = 0;
++  static constexpr size_t GuestToHost[] = {0 << RoundShift, 3 << RoundShift, 2 << RoundShift,
++                                           1 << RoundShift};
++  static inline thread_local u32 csr_ = 0;
++  static inline u32 getcsr() noexcept { return csr_; }
++  static inline void setcsr(u32 csr) noexcept { csr_ = csr; }
++  static inline void InitHostExceptions(u32&) noexcept {}
++};
++
+ #else
+ #error "Missing implementation for FPSCR."
+ #endif
+diff --git a/include/rex/ppc/context.h b/include/rex/ppc/context.h
+index 0ede5426..d416fbb6 100644
+--- a/include/rex/ppc/context.h
++++ b/include/rex/ppc/context.h
+@@ -101,13 +101,20 @@ struct CRRegister {
+   }
+ 
+   inline void setFromMask(simde__m128 mask, int imm) noexcept {
++#if defined(__wasm__)
++    // simde__m128 and simde__m128i are one type here: 0xF is a float compare, 0xFFFF a byte mask.
++    int m = imm == 0xFFFF ? simde_mm_movemask_epi8(simde_mm_castps_si128(mask))
++                          : simde_mm_movemask_ps(mask);
++#else
+     int m = simde_mm_movemask_ps(mask);
++#endif
+     lt = m == imm;
+     gt = 0;
+     eq = m == 0;
+     so = 0;
+   }
+ 
++#if !defined(__wasm__)
+   inline void setFromMask(simde__m128i mask, int imm) noexcept {
+     int m = simde_mm_movemask_epi8(mask);
+     lt = m == imm;
+@@ -115,6 +122,7 @@ struct CRRegister {
+     eq = m == 0;
+     so = 0;
+   }
++#endif
+ };
+ 
+ //=============================================================================
+diff --git a/include/rex/ppc/intrinsics.h b/include/rex/ppc/intrinsics.h
+index 3c2fe090..95f7db17 100644
+--- a/include/rex/ppc/intrinsics.h
++++ b/include/rex/ppc/intrinsics.h
+@@ -236,7 +236,7 @@ inline simde__m128i simde_mm_vsl(simde__m128i a, simde__m128i b) {
+   if (shift == 0)
+     return a;
+ 
+-#if defined(__x86_64__) || defined(_M_X64)
++#if defined(__x86_64__) || defined(_M_X64) || defined(__wasm__)
+   // Split into high and low 64-bit parts
+   simde__m128i low_shifted = simde_mm_slli_epi64(a, shift);
+   simde__m128i high_carry = simde_mm_srli_epi64(a, 64 - shift);
+@@ -287,7 +287,7 @@ inline simde__m128i simde_mm_vslo(simde__m128i a, simde__m128i b) {
+   if (shift_bytes >= 16)
+     return simde_mm_setzero_si128();
+ 
+-#if defined(__x86_64__) || defined(_M_X64)
++#if defined(__x86_64__) || defined(_M_X64) || defined(__wasm__)
+   alignas(16) uint8_t src[16], dst[16];
+   simde_mm_store_si128((simde__m128i*)src, a);
+   memset(dst, 0, sizeof(dst));
+@@ -318,7 +318,7 @@ inline simde__m128i simde_mm_vsro(simde__m128i a, simde__m128i b) {
+   if (shift_bytes >= 16)
+     return simde_mm_setzero_si128();
+ 
+-#if defined(__x86_64__) || defined(_M_X64)
++#if defined(__x86_64__) || defined(_M_X64) || defined(__wasm__)
+   alignas(16) uint8_t src[16], dst[16];
+   simde_mm_store_si128((simde__m128i*)src, a);
+   memset(dst, 0, sizeof(dst));
+diff --git a/include/rex/system/xmemory.h b/include/rex/system/xmemory.h
+index 0c39a420..6c13b895 100644
+--- a/include/rex/system/xmemory.h
++++ b/include/rex/system/xmemory.h
+@@ -46,6 +46,17 @@ constexpr u32 PhysicalHostOffset([[maybe_unused]] u32 guest_addr) noexcept {
+ #endif
+ }
+ 
++#if defined(__wasm__)
++/// WebAssembly: guest address == linear memory address, and linear memory can't map one page at
++/// two addresses. The console's three views of physical memory (0xA0000000, 0xC0000000 and
++/// 0xE0000000, the last one 4 KB further) are folded onto the first.
++constexpr u32 WasmFold(u32 guest_addr) noexcept {
++  if (guest_addr < 0xC0000000u) [[likely]]
++    return guest_addr;
++  return 0xA0000000u | ((guest_addr + (guest_addr >= 0xE0000000u ? 0x1000u : 0u)) & 0x1FFFFFFFu);
++}
++#endif
++
+ }  // namespace rex::memory::detail
+ 
+ namespace rex::memory {
+@@ -55,7 +66,12 @@ namespace rex::memory {
+ /// Same raw arithmetic as recompiled code; no Memory* or heap lookup needed.
+ template <typename T = u8*>
+ inline T GuestPtr(u8* base, u32 guest_address) noexcept {
++#if defined(__wasm__)
++  (void)base;
++  return reinterpret_cast<T>(static_cast<uintptr_t>(detail::WasmFold(guest_address)));
++#else
+   return reinterpret_cast<T>(base + guest_address + detail::PhysicalHostOffset(guest_address));
++#endif
+ }
+ 
+ class Memory;
+@@ -153,7 +169,12 @@ class BaseHeap {
+ 
+   template <typename T = uint8_t*>
+   inline T TranslateRelative(size_t relative_address) const {
++#if defined(__wasm__)
++    return reinterpret_cast<T>(static_cast<uintptr_t>(detail::WasmFold(
++        uint32_t(reinterpret_cast<uintptr_t>(membase_) + heap_base_ + relative_address))));
++#else
+     return reinterpret_cast<T>(membase_ + heap_base_ + host_address_offset_ + relative_address);
++#endif
+   }
+ 
+   // Disposes and decommits all memory and clears the page table.
+@@ -385,6 +406,9 @@ class Memory {
+   // Note that the contents at the specified host address are big-endian.
+   template <typename T = uint8_t*>
+   inline T TranslateVirtual(uint32_t guest_address) const {
++#if defined(__wasm__)
++    return reinterpret_cast<T>(static_cast<uintptr_t>(detail::WasmFold(guest_address)));
++#endif
+     uint8_t* host_address = virtual_membase_ + guest_address;
+     const auto heap = LookupHeap(guest_address);
+     if (heap) {
+diff --git a/include/rex/thread/fiber.h b/include/rex/thread/fiber.h
+index 352af674..e041a49d 100644
+--- a/include/rex/thread/fiber.h
++++ b/include/rex/thread/fiber.h
+@@ -20,7 +20,9 @@
+ // before including <ucontext.h>.
+ #define _XOPEN_SOURCE 700
+ #endif
++#if !REX_PLATFORM_WASM
+ #include <ucontext.h>
++#endif
+ #include <cstdint>
+ #include <vector>
+ #endif
+@@ -56,6 +58,10 @@ struct Fiber {
+ #if REX_PLATFORM_WIN32
+   void* handle_ = nullptr;
+   bool is_thread_fiber_ = false;
++#elif REX_PLATFORM_WASM
++  // A fiber is a thread that runs only while it holds the baton (fiber_wasm.cpp).
++  struct Impl;
++  Impl* impl_ = nullptr;
+ #elif REX_PLATFORM_LINUX || REX_PLATFORM_MAC
+   ucontext_t context_{};
+   std::vector<uint8_t> stack_;
+diff --git a/src/core/clock_posix.cpp b/src/core/clock_posix.cpp
+index 00f23828..052f09d3 100644
+--- a/src/core/clock_posix.cpp
++++ b/src/core/clock_posix.cpp
+@@ -18,6 +18,10 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
+ #include <mach/mach_time.h>
+ #endif
+ 
++#if REX_PLATFORM_WASM
++#define CLOCK_MONOTONIC_RAW CLOCK_MONOTONIC
++#endif
++
+ namespace rex::chrono {
+ 
+ uint64_t Clock::host_tick_frequency_platform() {
+@@ -26,6 +30,10 @@ uint64_t Clock::host_tick_frequency_platform() {
+   mach_timebase_info(&info);
+   return (uint64_t)((1000000000ull * (uint64_t)info.denom) / (uint64_t)info.numer);
+ #else
++#if REX_PLATFORM_WASM
++  // Browsers report a coarse resolution, but the clock counts nanoseconds.
++  return 1000000000ull;
++#endif
+   timespec res;
+   int error = clock_getres(CLOCK_MONOTONIC_RAW, &res);
+   assert_zero(error);
+diff --git a/src/core/dynlib_posix.cpp b/src/core/dynlib_posix.cpp
+index fcfd6c95..d235ab31 100644
+--- a/src/core/dynlib_posix.cpp
++++ b/src/core/dynlib_posix.cpp
+@@ -3,7 +3,18 @@
+ 
+ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only");
+ 
++#if REX_PLATFORM_WASM
++// No dlopen: the recompiled modules are linked in (web-port/runtime/static_modules.cpp).
++extern "C" void* rex_static_library(const char* path);
++extern "C" void* rex_static_symbol(void* library, const char* symbol);
++#define RTLD_NOW 0
++#define RTLD_LAZY 0
++static void* dlopen(const char* path, int) { return rex_static_library(path); }
++static void* dlsym(void* library, const char* symbol) { return rex_static_symbol(library, symbol); }
++static void dlclose(void*) {}
++#else
+ #include <dlfcn.h>
++#endif
+ 
+ namespace rex::platform {
+ 
+diff --git a/src/core/exception_handler_wasm.cpp b/src/core/exception_handler_wasm.cpp
+new file mode 100644
+index 00000000..d1a99cd5
+--- /dev/null
++++ b/src/core/exception_handler_wasm.cpp
+@@ -0,0 +1,15 @@
++/**
++ * @file        rex/core/exception_handler_wasm.cpp
++ * @brief       WebAssembly backend for rex::arch::ExceptionHandler
++ *
++ * There are no hardware faults to handle: a bad access traps the whole WebAssembly instance.
++ */
++#include <rex/platform.h>
++#if REX_PLATFORM_WASM
++#include <rex/exception_handler.h>
++
++namespace rex::arch {
++void ExceptionHandler::Install(Handler, void*) {}
++void ExceptionHandler::Uninstall(Handler, void*) {}
++}  // namespace rex::arch
++#endif  // REX_PLATFORM_WASM
+diff --git a/src/core/fiber_posix.cpp b/src/core/fiber_posix.cpp
+index 4fe1ca6f..61a025f5 100644
+--- a/src/core/fiber_posix.cpp
++++ b/src/core/fiber_posix.cpp
+@@ -17,7 +17,7 @@
+ #endif
+ 
+ #include <rex/platform.h>
+-#if REX_PLATFORM_LINUX || REX_PLATFORM_MAC
++#if (REX_PLATFORM_LINUX || REX_PLATFORM_MAC) && !REX_PLATFORM_WASM
+ 
+ #include <rex/thread/fiber.h>
+ 
+diff --git a/src/core/fiber_wasm.cpp b/src/core/fiber_wasm.cpp
+new file mode 100644
+index 00000000..7d398fee
+--- /dev/null
++++ b/src/core/fiber_wasm.cpp
+@@ -0,0 +1,126 @@
++/**
++ * @file        rex/core/fiber_wasm.cpp
++ * @brief       WebAssembly backend for rex::thread::Fiber
++ *
++ * WebAssembly can't switch stacks, so a fiber is a thread that runs only while it holds the baton:
++ * SwitchTo hands it to the target and waits for it to come back. Elsewhere a fiber shares its
++ * thread's thread_local variables (the current guest thread, the current fiber...), so a resumed
++ * fiber here takes the thread-local block of the thread that resumed it. Only one thread of a
++ * chain runs at a time, so they never use the block at once.
++ */
++#include <rex/platform.h>
++#if REX_PLATFORM_WASM
++
++#include <rex/thread/fiber.h>
++
++#include <algorithm>
++#include <atomic>
++#include <cassert>
++#include <cstdlib>
++#include <pthread.h>
++
++__asm__(".globaltype __tls_base, i32\n");
++
++namespace rex::thread {
++
++namespace {
++void SetTlsBase(void* base) {
++  __asm__ volatile("local.get %0\n\tglobal.set __tls_base" : : "r"(base));
++}
++
++struct Baton {
++  std::atomic<int32_t> open{0};
++  void Give() {
++    open.store(1, std::memory_order_release);
++    __builtin_wasm_memory_atomic_notify(reinterpret_cast<int32_t*>(&open), 1);
++  }
++  void Take() {
++    while (open.exchange(0, std::memory_order_acquire) == 0) {
++      __builtin_wasm_memory_atomic_wait32(reinterpret_cast<int32_t*>(&open), 0, -1);
++    }
++  }
++};
++}  // namespace
++
++struct Fiber::Impl {
++  Baton baton;
++  void* resumer_tls = nullptr;  // set by whoever hands this fiber the baton
++  void (*entry)(void*) = nullptr;
++  void* arg = nullptr;
++  pthread_t thread{};
++  bool is_thread_fiber = false;
++  std::atomic<bool> destroyed{false};
++
++  static void* Main(void* p) {
++    auto* impl = static_cast<Impl*>(p);
++    void* own_tls = __builtin_wasm_tls_base();
++    impl->baton.Take();
++    if (!impl->destroyed.load()) {
++      SetTlsBase(impl->resumer_tls);
++      impl->entry(impl->arg);
++      std::abort();  // a fiber's entry never returns
++    }
++    SetTlsBase(own_tls);
++    delete impl;
++    return nullptr;
++  }
++};
++
++thread_local Fiber* Fiber::tls_current_ = nullptr;
++
++Fiber* Fiber::ConvertCurrentThread() {
++  auto* f = new Fiber();
++  f->impl_ = new Impl();
++  f->impl_->is_thread_fiber = true;
++  tls_current_ = f;
++  return f;
++}
++
++Fiber* Fiber::Create(size_t stack_size, void (*entry)(void*), void* arg) {
++  auto* f = new Fiber();
++  f->impl_ = new Impl();
++  f->impl_->entry = entry;
++  f->impl_->arg = arg;
++  pthread_attr_t attr;
++  pthread_attr_init(&attr);
++  pthread_attr_setstacksize(&attr, std::clamp<size_t>(stack_size, 256 * 1024, 2 * 1024 * 1024));
++  int error = pthread_create(&f->impl_->thread, &attr, &Impl::Main, f->impl_);
++  pthread_attr_destroy(&attr);
++  if (error) {
++    delete f->impl_;
++    delete f;
++    return nullptr;
++  }
++  pthread_detach(f->impl_->thread);
++  return f;
++}
++
++void Fiber::SwitchTo(Fiber* target) {
++  Fiber* from = tls_current_;
++  if (from == target) return;
++  Impl* self = from->impl_;
++  target->impl_->resumer_tls = __builtin_wasm_tls_base();
++  tls_current_ = target;  // in the shared block: what the target sees as its current fiber
++  target->impl_->baton.Give();
++  self->baton.Take();
++  SetTlsBase(self->resumer_tls);
++}
++
++void Fiber::Destroy() {
++  if (impl_->is_thread_fiber) {
++    tls_current_ = nullptr;
++    delete impl_;
++  } else {
++    assert(this != tls_current_ && "Destroy called on the currently running fiber");
++    // A fiber that never ran ends now. One that ran stays parked in SwitchTo: its thread is leaked.
++    if (!impl_->resumer_tls) {
++      impl_->destroyed.store(true);
++      impl_->baton.Give();
++    }
++  }
++  delete this;
++}
++
++}  // namespace rex::thread
++
++#endif  // REX_PLATFORM_WASM
+diff --git a/src/core/filesystem_posix.cpp b/src/core/filesystem_posix.cpp
+index ef5bdf4e..2e79cd17 100644
+--- a/src/core/filesystem_posix.cpp
++++ b/src/core/filesystem_posix.cpp
+@@ -33,7 +33,9 @@
+ #include <dirent.h>
+ #include <ftw.h>
+ #include <libgen.h>
++#if !defined(__wasi__)
+ #include <pwd.h>
++#endif
+ 
+ // macOS off_t is 64-bit with no *64 large-file variants; Linux keeps the
+ // explicit *64 forms for legacy 32-bit off_t distributions.
+@@ -114,6 +116,9 @@ std::filesystem::path GetUserFolder() {
+     return std::filesystem::path(*home) / ".local" / "share";
+   }
+ 
++#if defined(__wasi__)
++  return "/userdata";
++#else
+   // if HOME not set, fall back to passwd entry
+   struct passwd pw1;
+   struct passwd* pw;
+@@ -121,6 +126,7 @@ std::filesystem::path GetUserFolder() {
+   getpwuid_r(getuid(), &pw1, buf, sizeof(buf), &pw);
+   assert(&pw1 == pw);  // sanity check
+   return std::filesystem::path(pw->pw_dir) / ".local" / "share";
++#endif
+ }
+ 
+ FILE* OpenFile(const std::filesystem::path& path, const std::string_view mode) {
+diff --git a/src/core/memory_wasm.cpp b/src/core/memory_wasm.cpp
+new file mode 100644
+index 00000000..a486cacb
+--- /dev/null
++++ b/src/core/memory_wasm.cpp
+@@ -0,0 +1,76 @@
++/**
++ * @file        rex/core/memory_wasm.cpp
++ * @brief       WebAssembly backend for rex::memory's virtual memory functions
++ *
++ * Linear memory is the guest memory: committing grows it, and what it adds reads as zeros. There
++ * is no protection. A decommitted range is cleared, because the next commit must read zeros.
++ */
++#include <rex/platform.h>
++#if REX_PLATFORM_WASM
++#include <rex/memory/utils.h>
++
++#include <cstdint>
++#include <cstring>
++#include <mutex>
++
++namespace rex::memory {
++
++namespace {
++constexpr uint64_t kWasmPage = 0x10000;
++std::mutex grow_mutex;
++
++uint64_t MemoryBytes() { return uint64_t(__builtin_wasm_memory_size(0)) * kWasmPage; }
++
++bool EnsureMemory(uint64_t end) {
++  if (end <= MemoryBytes()) return true;
++  std::lock_guard<std::mutex> lock(grow_mutex);
++  const uint64_t have = MemoryBytes();
++  if (end <= have) return true;
++  // 16 MB steps: every grow makes each worker refresh its views.
++  constexpr uint64_t kStep = 16ull << 20;
++  uint64_t want = (end + kStep - 1) & ~(kStep - 1);
++  if (want > 0x100000000ull) want = 0x100000000ull;
++  return __builtin_wasm_memory_grow(0, size_t((want - have) / kWasmPage)) != size_t(-1);
++}
++}  // namespace
++
++size_t page_size() { return 0x1000; }
++size_t allocation_granularity() { return 0x1000; }
++bool IsWritableExecutableMemorySupported() { return false; }
++
++void* AllocFixed(void* base_address, size_t length, AllocationType allocation_type, PageAccess) {
++  if (!base_address) return nullptr;
++  if (allocation_type != AllocationType::kReserve &&
++      !EnsureMemory(uint64_t(reinterpret_cast<uintptr_t>(base_address)) + length)) {
++    return nullptr;
++  }
++  return base_address;
++}
++
++bool DeallocFixed(void* base_address, size_t length, DeallocationType) {
++  const uint64_t begin = reinterpret_cast<uintptr_t>(base_address);
++  uint64_t end = begin + length;
++  if (end > MemoryBytes()) end = MemoryBytes();
++  if (begin < end) std::memset(base_address, 0, size_t(end - begin));
++  return true;
++}
++
++bool Protect(void*, size_t, PageAccess, PageAccess* out_old_access) {
++  if (out_old_access) *out_old_access = PageAccess::kReadWrite;
++  return true;
++}
++
++bool QueryProtect(void*, size_t&, PageAccess& access_out) {
++  access_out = PageAccess::kReadWrite;
++  return true;
++}
++
++FileMappingHandle CreateFileMappingHandle(const std::filesystem::path&, size_t, PageAccess, bool) {
++  return kFileMappingHandleInvalid;
++}
++void CloseFileMappingHandle(FileMappingHandle, const std::filesystem::path&) {}
++void* MapFileView(FileMappingHandle, void*, size_t, PageAccess, size_t) { return nullptr; }
++bool UnmapFileView(FileMappingHandle, void*, size_t) { return true; }
++
++}  // namespace rex::memory
++#endif  // REX_PLATFORM_WASM
+diff --git a/src/core/seh_posix.cpp b/src/core/seh_posix.cpp
+index 5e0a9328..d11c733c 100644
+--- a/src/core/seh_posix.cpp
++++ b/src/core/seh_posix.cpp
+@@ -30,6 +30,7 @@ int seh_filter(uint32_t /*code*/, void* /*ep*/) {
+   return 0;
+ }
+ 
++#if !REX_PLATFORM_WASM
+ /// Signal handler for SIGSEGV/SIGBUS/SIGFPE/SIGILL
+ static void signal_handler(int sig, siginfo_t* info, void* /*ucontext*/) {
+   // Only handle if we're in SEH-protected code
+@@ -72,9 +73,13 @@ static void signal_handler(int sig, siginfo_t* info, void* /*ucontext*/) {
+   // This works because libunwind can unwind through signal frames
+   throw SehException(code, address);
+ }
++#endif
+ 
+ [[noreturn]] void seh_rethrow() {
+   // Map stored code back to signal and re-raise
++#if REX_PLATFORM_WASM
++  abort();  // a bad access traps the whole WebAssembly instance: nothing to rethrow
++#else
+   uint32_t code = tls_seh_state.code;
+   int sig;
+   switch (code) {
+@@ -98,6 +103,7 @@ static void signal_handler(int sig, siginfo_t* info, void* /*ucontext*/) {
+   signal(sig, SIG_DFL);
+   raise(sig);
+   abort();  // Should not reach here
++#endif
+ }
+ 
+ void seh_initialize() {
+@@ -105,6 +111,7 @@ void seh_initialize() {
+     return;  // Already initialized
+   }
+ 
++#if !REX_PLATFORM_WASM
+   struct sigaction sa;
+   sa.sa_sigaction = signal_handler;
+   sigemptyset(&sa.sa_mask);
+@@ -114,6 +121,7 @@ void seh_initialize() {
+   sigaction(SIGBUS, &sa, nullptr);
+   sigaction(SIGFPE, &sa, nullptr);
+   sigaction(SIGILL, &sa, nullptr);
++#endif
+ }
+ 
+ bool& seh_active() {
+diff --git a/src/core/socket_posix.cpp b/src/core/socket_posix.cpp
+index b4b885a3..01a4c3ea 100644
+--- a/src/core/socket_posix.cpp
++++ b/src/core/socket_posix.cpp
+@@ -9,11 +9,20 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
+ namespace rex::net {
+ 
+ int socket_close(SocketHandle handle) {
++#if defined(__wasm__)
++  return 0;  // not a real descriptor (src/system/xsocket.cpp)
++#else
+   return close(static_cast<int>(handle));
++#endif
+ }
+ 
+ int socket_ioctl(SocketHandle handle, uint32_t cmd, uint8_t* arg) {
++#if defined(__wasm__)
++  if (cmd == 0x4004667F && arg) *reinterpret_cast<uint32_t*>(arg) = 0;  // FIONREAD
++  return 0;
++#else
+   return ioctl(static_cast<int>(handle), cmd, arg);
++#endif
+ }
+ 
+ }  // namespace rex::net
+diff --git a/src/core/threading.cpp b/src/core/threading.cpp
+index fd06c662..b36bc46c 100644
+--- a/src/core/threading.cpp
++++ b/src/core/threading.cpp
+@@ -22,7 +22,11 @@ namespace rex::thread {
+ uint32_t logical_processor_count() {
+   static uint32_t value = 0;
+   if (!value) {
++#if defined(__wasm__)
++    value = 6;  // the console's hardware threads; wasi reports 1
++#else
+     value = std::thread::hardware_concurrency();
++#endif
+   }
+   return value;
+ }
+diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
+index 9ac8d15f..5950a5bd 100644
+--- a/src/core/threading_posix.cpp
++++ b/src/core/threading_posix.cpp
+@@ -114,6 +114,15 @@ enum class SignalType {
+   k_Count
+ };
+ 
++#if REX_PLATFORM_WASM
++// WebAssembly has no signals. A thread is suspended only by itself or before it starts; user
++// callbacks are drained by the alertable waits, which poll (AlertableSleep). Exit unwinds the
++// thread's stack with this exception, caught in ThreadStartRoutine.
++struct WasmThreadExit {
++  int code;
++};
++void install_signal_handler(SignalType) {}
++#else
+ int GetSystemSignal(SignalType num) {
+ #if defined(__APPLE__)
+   // macOS has no realtime signals (SIGRTMIN..SIGRTMAX); map the runtime's
+@@ -169,6 +178,7 @@ void install_signal_handler(SignalType type) {
+     signal_handler_installed[static_cast<size_t>(type)] = false;
+   }
+ }
++#endif  // REX_PLATFORM_WASM
+ 
+ // TODO(dougvj)
+ void EnableAffinityConfiguration() {}
+@@ -178,6 +188,8 @@ void EnableAffinityConfiguration() {}
+ uint32_t current_thread_system_id() {
+ #if defined(__APPLE__)
+   return static_cast<uint32_t>(pthread_mach_thread_np(pthread_self()));
++#elif REX_PLATFORM_WASM
++  return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(pthread_self()));
+ #else
+   return static_cast<uint32_t>(syscall(SYS_gettid));
+ #endif
+@@ -192,7 +204,16 @@ void SyncMemory() {
+   __sync_synchronize();
+ }
+ 
++// Obeys a Suspend or Terminate that another thread asked of this one. WebAssembly has no signals, so
++// it is called where a thread blocks; elsewhere the signal has already done it.
++#if REX_PLATFORM_WASM
++static void CurrentThreadSuspendPoint();
++#else
++static void CurrentThreadSuspendPoint() {}
++#endif
++
+ void Sleep(std::chrono::microseconds duration) {
++  CurrentThreadSuspendPoint();
+   timespec rqtp = DurationToTimeSpec(duration);
+   timespec rmtp = {};
+   auto p_rqtp = &rqtp;
+@@ -204,6 +225,7 @@ void Sleep(std::chrono::microseconds duration) {
+     // in which case, we start sleeping again for the remainder
+     std::swap(p_rqtp, p_rmtp);
+   } while (ret == -1 && errno == EINTR);
++  CurrentThreadSuspendPoint();
+ }
+ 
+ // TODO(bwrsandman) Implement by allowing alert interrupts from IO operations
+@@ -651,10 +673,16 @@ class PosixCondition<Thread> : public PosixConditionBase {
+     pthread_attr_t attr;
+     if (pthread_attr_init(&attr) != 0)
+       return false;
++#if REX_PLATFORM_WASM
++    // Only address-taken locals live on this (shadow) stack; the engine provides the call stack.
++    params.stack_size = std::clamp<size_t>(params.stack_size, 256 * 1024, 2 * 1024 * 1024);
++    params.initial_priority = 0;
++#endif
+     if (pthread_attr_setstacksize(&attr, params.stack_size) != 0) {
+       pthread_attr_destroy(&attr);
+       return false;
+     }
++#if !REX_PLATFORM_WASM
+     if (params.initial_priority != 0) {
+       sched_param sched{};
+       sched.sched_priority = params.initial_priority + 1;
+@@ -667,6 +695,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
+         return false;
+       }
+     }
++#endif
+     if (pthread_create(&thread_, &attr, ThreadStartRoutine, start_data) != 0) {
+       pthread_attr_destroy(&attr);
+       return false;
+@@ -718,7 +747,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
+         std::lock_guard<std::mutex> lock(android_pre_api_26_name_mutex_);
+         rex::string::copy_truncating(result.data(), android_pre_api_26_name_, result.size());
+       }
+-#else
++#elif !REX_PLATFORM_WASM
+       if (pthread_getname_np(thread_, result.data(), result.size() - 1) != 0) {
+         assert_always();
+       }
+@@ -736,7 +765,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
+       if (pthread_equal(thread_, pthread_self())) {
+         pthread_setname_np(std::string(name).c_str());
+       }
+-#else
++#elif !REX_PLATFORM_WASM
+       pthread_setname_np(thread_, std::string(name).c_str());
+ #endif
+ #if REX_PLATFORM_ANDROID
+@@ -759,12 +788,12 @@ class PosixCondition<Thread> : public PosixConditionBase {
+ #if defined(__APPLE__)
+   uint32_t system_id() const { return static_cast<uint32_t>(pthread_mach_thread_np(thread_)); }
+ #else
+-  uint32_t system_id() const { return static_cast<uint32_t>(thread_); }
++  uint32_t system_id() const { return (uint32_t)(uintptr_t)thread_; }
+ #endif
+ 
+   uint64_t affinity_mask() {
+     WaitStarted();
+-#if defined(__APPLE__)
++#if defined(__APPLE__) || REX_PLATFORM_WASM
+     // macOS doesn't expose Linux-style pthread affinity masks; report every
+     // logical processor as available.
+     auto cpu_count = std::min<uint32_t>(logical_processor_count(), 64);
+@@ -795,7 +824,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
+ 
+   void set_affinity_mask(uint64_t mask) {
+     WaitStarted();
+-#if defined(__APPLE__)
++#if defined(__APPLE__) || REX_PLATFORM_WASM
+     // macOS doesn't expose Linux-style pthread affinity masks; keep this a
+     // no-op so higher layers can build and run.
+     (void)mask;
+@@ -821,6 +850,9 @@ class PosixCondition<Thread> : public PosixConditionBase {
+ 
+   int priority() {
+     WaitStarted();
++#if REX_PLATFORM_WASM
++    return priority_;
++#else
+     int policy;
+     sched_param param{};
+     int ret = pthread_getschedparam(thread_, &policy, &param);
+@@ -829,10 +861,14 @@ class PosixCondition<Thread> : public PosixConditionBase {
+     }
+ 
+     return param.sched_priority;
++#endif
+   }
+ 
+   void set_priority(int new_priority) {
+     WaitStarted();
++#if REX_PLATFORM_WASM
++    priority_ = new_priority;  // every worker has the browser's own priority
++#else
+     sched_param param{};
+     param.sched_priority = new_priority;
+     int result = pthread_setschedparam(thread_, SCHED_FIFO, &param);
+@@ -849,6 +885,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
+           break;
+       }
+     }
++#endif
+   }
+ 
+   void QueueUserCallback(std::function<void()> callback) {
+@@ -868,7 +905,9 @@ class PosixCondition<Thread> : public PosixConditionBase {
+       return;
+     }
+ 
+-#if defined(__APPLE__)
++#if REX_PLATFORM_WASM
++    int result = 0;
++#elif defined(__APPLE__)
+     // macOS has no sigqueue/pthread_sigqueue; pthread_kill delivers the signal
+     // without the sigval payload.
+     int result = pthread_kill(thread_, GetSystemSignal(SignalType::kThreadUserCallback));
+@@ -951,8 +990,14 @@ class PosixCondition<Thread> : public PosixConditionBase {
+       return true;
+     }
+ 
++#if REX_PLATFORM_WASM
++    // Another running thread can't be stopped from here: it stops at its next wait or sleep
++    // (SuspendPoint).
++    return true;
++#else
+     int result = pthread_kill(thread_, GetSystemSignal(SignalType::kThreadSuspend));
+     return result == 0;
++#endif
+   }
+ 
+   void Terminate(int exit_code) {
+@@ -980,6 +1025,10 @@ class PosixCondition<Thread> : public PosixConditionBase {
+       signaled_ = true;
+       cond_.notify_all();
+     }
++#if REX_PLATFORM_WASM
++    // Another thread ends at its next wait or sleep (SuspendPoint).
++    if (is_current_thread) throw WasmThreadExit{exit_code};
++#else
+     if (is_current_thread) {
+       pthread_exit(reinterpret_cast<void*>(exit_code));
+     } else {
+@@ -993,8 +1042,24 @@ class PosixCondition<Thread> : public PosixConditionBase {
+       }
+ #endif
+     }
++#endif
+   }
+ 
++#if REX_PLATFORM_WASM
++  // Called by the thread itself where it may block: obeys a Suspend or Terminate of another thread.
++  void SuspendPoint() {
++    std::unique_lock<std::mutex> lock(state_mutex_);
++    if (state_ == State::kFinished) {
++      lock.unlock();
++      throw WasmThreadExit{exit_code_};
++    }
++    if (state_ == State::kSuspended) {
++      lock.unlock();
++      WaitSuspended();
++    }
++  }
++#endif
++
+   void WaitStarted() const {
+     std::unique_lock<std::mutex> lock(state_mutex_);
+     state_signal_.wait(lock, [this] { return state_ != State::kUninitialized; });
+@@ -1043,6 +1108,9 @@ class PosixCondition<Thread> : public PosixConditionBase {
+   mutable std::condition_variable state_signal_;
+   std::deque<std::function<void()>> user_callbacks_;
+   std::atomic<bool> has_pending_user_callbacks_{false};
++#if REX_PLATFORM_WASM
++  int priority_ = 0;
++#endif
+ #if REX_PLATFORM_ANDROID
+   // Name accessible via name() on Android before API 26 which added
+   // pthread_getname_np.
+@@ -1160,7 +1228,10 @@ WaitResult Wait(WaitHandle* wait_handle, bool is_alertable, std::chrono::millise
+     return WaitResult::kFailed;
+   }
+   if (!is_alertable) {
+-    return posix_wait_handle->condition().Wait(timeout);
++    CurrentThreadSuspendPoint();
++    auto result = posix_wait_handle->condition().Wait(timeout);
++    CurrentThreadSuspendPoint();
++    return result;
+   }
+ 
+   ScopedAlertableState alertable_state_guard(true);
+@@ -1193,7 +1264,9 @@ WaitResult SignalAndWait(WaitHandle* wait_handle_to_signal, WaitHandle* wait_han
+   }
+ 
+   if (!is_alertable) {
+-    return posix_wait_handle_to_wait_on->condition().Wait(timeout);
++    auto wait_result = posix_wait_handle_to_wait_on->condition().Wait(timeout);
++    CurrentThreadSuspendPoint();
++    return wait_result;
+   }
+ 
+   ScopedAlertableState alertable_state_guard(true);
+@@ -1225,7 +1298,10 @@ std::pair<WaitResult, size_t> WaitMultiple(WaitHandle* wait_handles[], size_t wa
+     conditions.push_back(&handle->condition());
+   }
+   if (!is_alertable) {
+-    return PosixConditionBase::WaitMultiple(std::move(conditions), wait_all, timeout);
++    CurrentThreadSuspendPoint();
++    auto wait_result = PosixConditionBase::WaitMultiple(std::move(conditions), wait_all, timeout);
++    CurrentThreadSuspendPoint();
++    return wait_result;
+   }
+ 
+   ScopedAlertableState alertable_state_guard(true);
+@@ -1394,12 +1470,21 @@ class PosixThread : public PosixConditionHandle<Thread> {
+   void Terminate(int exit_code) override { handle_.Terminate(exit_code); }
+ 
+   void WaitSuspended() { handle_.WaitSuspended(); }
++#if REX_PLATFORM_WASM
++  void SuspendPoint() { handle_.SuspendPoint(); }
++#endif
+ };
+ 
+ thread_local PosixThread* current_thread_ = nullptr;
+ 
++#if REX_PLATFORM_WASM
++static void CurrentThreadSuspendPoint() {
++  if (current_thread_) current_thread_->SuspendPoint();
++}
++#endif
++
+ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
+-#if !REX_PLATFORM_ANDROID
++#if !REX_PLATFORM_ANDROID && !REX_PLATFORM_WASM
+   if (pthread_setcanceltype(PTHREAD_CANCEL_ASYNCHRONOUS, nullptr) != 0) {
+     assert_always();
+   }
+@@ -1437,7 +1522,19 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
+                                        [thread] { return thread->handle_.suspend_count_ == 0; });
+   }
+ 
++#if REX_PLATFORM_WASM
++  try {
++    start_routine();
++  } catch (const WasmThreadExit&) {
++    // Terminate has already published the end of the thread, and the unwinding may have released the
++    // last reference to it: `thread` is not to be touched any more.
++    current_thread_ = nullptr;
++    current_thread_condition_ = nullptr;
++    return nullptr;
++  }
++#else
+   start_routine();
++#endif
+ 
+   {
+     std::unique_lock<std::mutex> lock(thread->handle_.state_mutex_);
+@@ -1502,7 +1599,11 @@ void Thread::Exit(int exit_code) {
+     current_thread_->Terminate(exit_code);
+   } else {
+     // Should only happen with the main thread
++#if REX_PLATFORM_WASM
++    throw WasmThreadExit{exit_code};
++#else
+     pthread_exit(reinterpret_cast<void*>(exit_code));
++#endif
+   }
+   // Function must not return
+   assert_always();
+@@ -1511,7 +1612,7 @@ void Thread::Exit(int exit_code) {
+ void set_current_thread_name(const std::string_view name) {
+ #if defined(__APPLE__)
+   pthread_setname_np(std::string(name).c_str());
+-#else
++#elif !REX_PLATFORM_WASM
+   pthread_setname_np(pthread_self(), std::string(name).c_str());
+ #endif
+ #if REX_PLATFORM_ANDROID
+@@ -1521,6 +1622,7 @@ void set_current_thread_name(const std::string_view name) {
+ #endif
+ }
+ 
++#if !REX_PLATFORM_WASM
+ static void signal_handler(int signal, siginfo_t* /*info*/, void* /*context*/) {
+   switch (GetSystemSignalType(signal)) {
+     case SignalType::kThreadSuspend: {
+@@ -1542,5 +1644,6 @@ static void signal_handler(int signal, siginfo_t* /*info*/, void* /*context*/) {
+       assert_always();
+   }
+ }
++#endif  // !REX_PLATFORM_WASM
+ 
+ }  // namespace rex::thread
+diff --git a/src/input/input_system.cpp b/src/input/input_system.cpp
+index 78679840..d429e91a 100644
+--- a/src/input/input_system.cpp
++++ b/src/input/input_system.cpp
+@@ -21,7 +21,9 @@
+ #include <rex/input/input_system.h>
+ #include <rex/input/mnk/mnk_input_driver.h>
+ #include <rex/input/nop/nop_input_driver.h>
++#if !defined(__wasm__)
+ #include <rex/input/sdl/sdl_input_driver.h>
++#endif
+ #include <rex/input/state_merge.h>
+ #include <rex/input/xinput/xinput_input_driver.h>
+ #include <rex/logging.h>
+@@ -380,6 +382,7 @@ std::unique_ptr<InputSystem> CreateDefaultInputSystem(bool tool_mode) {
+     }
+ #endif
+ 
++#if !defined(__wasm__)  // the page supplies the pads (web-port/runtime)
+     if (REXCVAR_GET(input_backend) == "sdl") {
+       auto sdl_driver = std::make_unique<sdl::SDLInputDriver>(nullptr, 0);
+       if (sdl_driver->Setup() == X_STATUS_SUCCESS) {
+@@ -392,6 +395,7 @@ std::unique_ptr<InputSystem> CreateDefaultInputSystem(bool tool_mode) {
+     if (mnk_driver->Setup() == X_STATUS_SUCCESS) {
+       input->AddDriver(std::move(mnk_driver));
+     }
++#endif
+   }
+ 
+   // NOP driver (primary in tool mode, fallback otherwise)
+diff --git a/src/kernel/crt/heap.cpp b/src/kernel/crt/heap.cpp
+index 1bebea98..bc2337f5 100644
+--- a/src/kernel/crt/heap.cpp
++++ b/src/kernel/crt/heap.cpp
+@@ -35,7 +35,9 @@ namespace {
+ 
+ struct SizeHeader {
+   uint64_t requested_size;
+-  uint64_t reserved;  // padding to O1HEAP_ALIGNMENT
++#if UINTPTR_MAX > 0xFFFFFFFFu
++  uint64_t reserved;  // padding to O1HEAP_ALIGNMENT (4 pointers' size)
++#endif
+ };
+ static_assert(sizeof(SizeHeader) == O1HEAP_ALIGNMENT,
+               "SizeHeader must be exactly one O1HEAP_ALIGNMENT unit");
+@@ -248,7 +250,9 @@ uint32_t ReXHeap::AllocLocked(uint32_t size, bool zero) {
+ 
+     auto* hdr = static_cast<SizeHeader*>(ptr);
+     hdr->requested_size = size;
++#if UINTPTR_MAX > 0xFFFFFFFFu
+     hdr->reserved = 0;
++#endif
+ 
+     void* user_ptr = static_cast<uint8_t*>(ptr) + kHeaderSize;
+     if (zero) {
+diff --git a/src/kernel/xam/xam_net.cpp b/src/kernel/xam/xam_net.cpp
+index 3cbb6526..606beb44 100644
+--- a/src/kernel/xam/xam_net.cpp
++++ b/src/kernel/xam/xam_net.cpp
+@@ -18,6 +18,9 @@
+ #include <sys/select.h>
+ #endif
+ 
++#if defined(__wasi__)
++#include <sys/select.h>
++#endif
+ #include <rex/chrono/clock.h>
+ #include <rex/kernel/xam/module.h>
+ #include <rex/kernel/xam/private.h>
+@@ -850,8 +853,18 @@ i32 NetDll_select_entry(i32 caller, i32 nfds, ppc_ptr_t<x_fd_set> readfds,
+                                              reinterpret_cast<int32_t*>(&timeout.tv_usec));
+     timeout_in = &timeout;
+   }
++#if REX_PLATFORM_WASM
++  // Offline sockets never become ready.
++  FD_ZERO(&native_readfds);
++  FD_ZERO(&native_writefds);
++  FD_ZERO(&native_exceptfds);
++  int ret = 0;
++  if (timeout_in)
++    rex::thread::Sleep(std::chrono::milliseconds(timeout.tv_sec * 1000 + timeout.tv_usec / 1000));
++#else
+   int ret = select(nfds, readfds ? &native_readfds : nullptr, writefds ? &native_writefds : nullptr,
+                    exceptfds ? &native_exceptfds : nullptr, timeout_in);
++#endif
+   if (readfds) {
+     host_readfds.UpdateFrom(&native_readfds);
+     host_readfds.Store(readfds);
+@@ -877,6 +890,9 @@ u32 NetDll_recv_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32 bu
+     return -1;
+   }
+ 
++#if REX_PLATFORM_WASM
++  XThread::SetLastError(0x2733);  // WSAEWOULDBLOCK
++#endif
+   return socket->Recv(buf_ptr, buf_len, flags);
+ }
+ 
+@@ -912,6 +928,8 @@ u32 NetDll_recvfrom_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u3
+ #if REX_PLATFORM_WIN32
+     uint32_t error_code = WSAGetLastError();
+     XThread::SetLastError(error_code);
++#elif REX_PLATFORM_WASM
++    XThread::SetLastError(0x2733);  // WSAEWOULDBLOCK
+ #else
+     XThread::SetLastError(0x0);
+ #endif
+@@ -968,6 +986,10 @@ u32 NetDll_getsockname_entry(u32 caller, u32 socket_handle,
+       static_cast<SOCKET>(socket->native_handle()),
+       reinterpret_cast<sockaddr*>(&native_name),
+       &native_len);
++#elif REX_PLATFORM_WASM
++  int native_len = sizeof(native_name);
++  int ret = 0;
++  native_name.sin_family = 2;
+ #else
+   socklen_t native_len = sizeof(native_name);
+   int ret = ::getsockname(
+diff --git a/src/kernel/xboxkrnl/xboxkrnl_rtl.cpp b/src/kernel/xboxkrnl/xboxkrnl_rtl.cpp
+index bc6d50af..31c21a2a 100644
+--- a/src/kernel/xboxkrnl/xboxkrnl_rtl.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_rtl.cpp
+@@ -13,7 +13,9 @@
+ #pragma GCC diagnostic ignored "-Wunused-parameter"
+ 
+ #include <algorithm>
++#if !defined(__wasm__)
+ #include <immintrin.h>
++#endif
+ #include <string>
+ 
+ #include <rex/chrono/chrono_steady_cast.h>
+@@ -399,7 +401,9 @@ void RtlEnterCriticalSection_entry(ppc_ptr_t<X_RTL_CRITICAL_SECTION> cs) {
+       cs->recursion_count = 1;
+       return;
+     }
++#if !defined(__wasm__)  // no pause instruction in WebAssembly
+     _mm_pause();
++#endif
+   }
+ 
+   if (rex::thread::atomic_inc(&cs->lock_count) != 0) {
+diff --git a/src/system/mmio_handler.cpp b/src/system/mmio_handler.cpp
+index 2b930058..e102df05 100644
+--- a/src/system/mmio_handler.cpp
++++ b/src/system/mmio_handler.cpp
+@@ -358,6 +358,9 @@ bool MMIOHandler::TryDecodeLoadStore(const uint8_t* p, DecodedLoadStore& decoded
+ 
+   return true;
+ 
++#elif REX_ARCH_WASM
++  // No faults in WebAssembly: the recompiled code calls CheckLoad / CheckStore itself.
++  return false;
+ #else
+ #error TryDecodeLoadStore not implemented for the target CPU architecture.
+   return false;
+@@ -474,7 +477,7 @@ bool MMIOHandler::ExceptionCallback(arch::Exception* ex) {
+       assert_true(value_reg == DecodedLoadStore::kArm64ValueRegZero);
+       // Register write is ignored for X31.
+     }
+-#else
++#elif !REX_ARCH_WASM
+ #error Register value writing not implemented for the target CPU architecture.
+ #endif  // REX_ARCH
+   } else {
+@@ -496,6 +499,8 @@ bool MMIOHandler::ExceptionCallback(arch::Exception* ex) {
+         assert_true(value_reg == DecodedLoadStore::kArm64ValueRegZero);
+         value = 0;
+       }
++#elif REX_ARCH_WASM
++      value = 0;
+ #else
+ #error Register value reading not implemented for the target CPU architecture.
+ #endif  // REX_ARCH
+diff --git a/src/system/xmemory.cpp b/src/system/xmemory.cpp
+index 121f3214..ac880794 100644
+--- a/src/system/xmemory.cpp
++++ b/src/system/xmemory.cpp
+@@ -134,6 +134,12 @@ Memory::~Memory() {
+ bool Memory::Initialize() {
+   file_name_ = fmt::format("xenia_memory_{}", chrono::Clock::QueryHostTickCount());
+ 
++#if REX_PLATFORM_WASM
++  // Linear memory is the guest memory (see detail::WasmFold): nothing to reserve or map.
++  mapping_base_ = nullptr;
++  virtual_membase_ = nullptr;
++  physical_membase_ = reinterpret_cast<uint8_t*>(0xA0000000u);
++#else
+   // Create main page file-backed mapping. This is all reserved but
+   // uncommitted (so it shouldn't expand page file).
+   // Round up to allocation granularity to accommodate platforms with large pages.
+@@ -176,6 +182,7 @@ bool Memory::Initialize() {
+ #endif
+   virtual_membase_ = mapping_base_;
+   physical_membase_ = mapping_base_ + 0x100000000ull;
++#endif  // REX_PLATFORM_WASM
+ 
+   REXSYS_INFO("Guest memory arena mapped: virtual base 0x{:016X}, physical base 0x{:016X}",
+               reinterpret_cast<uintptr_t>(virtual_membase_),
+@@ -203,10 +210,20 @@ bool Memory::Initialize() {
+ 
+   // Protect the first and last 64kb of memory.
+   heaps_.v00000000.AllocFixed(0x00000000, 0x10000, 0x10000,
++#if REX_PLATFORM_WASM
++                              memory::kMemoryAllocationReserve,  // nothing to protect it with
++#else
+                               memory::kMemoryAllocationReserve | memory::kMemoryAllocationCommit,
++#endif
+                               !REXCVAR_GET(protect_zero)
+                                   ? memory::kMemoryProtectRead | memory::kMemoryProtectWrite
+                                   : memory::kMemoryProtectNoAccess);
++#if REX_PLATFORM_WASM
++  // The runtime's own data, stacks and heap live below 0x20000000 (sbrk_wasm.c): the guest's 4 KB
++  // page heap starts above.
++  heaps_.v00000000.AllocFixed(0x00010000, 0x1FFF0000, 0x10000, memory::kMemoryAllocationReserve,
++                              memory::kMemoryProtectNoAccess);
++#endif
+   heaps_.physical.AllocFixed(0x1FFF0000, 0x10000, 0x10000, memory::kMemoryAllocationReserve,
+                              memory::kMemoryProtectNoAccess);
+ 
+diff --git a/src/system/xsocket.cpp b/src/system/xsocket.cpp
+index 2d13ac89..179f021c 100644
+--- a/src/system/xsocket.cpp
++++ b/src/system/xsocket.cpp
+@@ -31,6 +31,34 @@
+ #include <sys/socket.h>
+ #endif
+ 
++#if REX_PLATFORM_WASM
++// The browser has no sockets: one opens and binds as on an offline console, what it sends is lost,
++// nothing ever arrives and no connection succeeds. (A socket that cannot even be created makes the
++// game's network library lose memory on every retry until its heap is full.)
++#include <atomic>
++namespace {
++constexpr int kFirstOfflineSocket = 0x40000000;
++int offline_socket(int, int, int) {
++  static std::atomic<int> next{kFirstOfflineSocket};
++  return next++;
++}
++int offline_ok(...) { return 0; }
++int offline_fail(...) { return -1; }
++ssize_t offline_send(int, const void*, size_t size, ...) { return ssize_t(size); }
++}  // namespace
++#define socket offline_socket
++#define setsockopt offline_ok
++#define bind offline_ok
++#define listen offline_ok
++#define shutdown offline_ok
++#define connect offline_fail
++#define accept offline_fail
++#define recv offline_fail
++#define recvfrom offline_fail
++#define send offline_send
++#define sendto offline_send
++#endif
++
+ namespace rex::system {
+ 
+ XSocket::XSocket(KernelState* kernel_state) : XObject(kernel_state, kObjectType) {}
+@@ -186,7 +214,7 @@ int XSocket::RecvFrom(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADD
+   }
+   */
+ 
+-  sockaddr_in nfrom;
++  sockaddr_in nfrom = {};
+   socklen_t nfromlen = sizeof(sockaddr_in);
+   int ret = recvfrom(native_handle_, reinterpret_cast<char*>(buf), buf_len, flags,
+                      (sockaddr*)&nfrom, &nfromlen);
