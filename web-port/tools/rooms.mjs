@@ -17,6 +17,9 @@ if (TURN_HOST && (TURN_SECRET.length < 16 || TURN_SECRET === 'CHANGE_ME')) {
   process.exit(2);
 }
 
+// tells a browser its public address when this server's port 3478 is closed: enough for a direct connection
+const PUBLIC_STUN = { urls: 'stun:stun.l.google.com:19302' };
+
 const MAX_ROOMS = 20, MAX_BODY = 64 * 1024, MAX_QUEUE = 200;
 const GUEST_GRACE = 10_000, HOST_GRACE = 10 * 60_000, CREDENTIAL_HOURS = 12;
 
@@ -25,10 +28,10 @@ const same = (a, b) => crypto.timingSafeEqual(crypto.createHash('sha256').update
 
 /** STUN and TURN for the browsers; the TURN password is made for this visit and expires (coturn's use-auth-secret). */
 function ice() {
-  if (!TURN_HOST) return [];
+  if (!TURN_HOST) return [PUBLIC_STUN];
   const username = `${Math.floor(Date.now() / 1000) + CREDENTIAL_HOURS * 3600}:street`;
   const credential = crypto.createHmac('sha1', TURN_SECRET).update(username).digest('base64');
-  return [{ urls: `stun:${TURN_HOST}:3478` },
+  return [{ urls: `stun:${TURN_HOST}:3478` }, PUBLIC_STUN,
     { urls: [`turn:${TURN_HOST}:3478?transport=udp`, `turn:${TURN_HOST}:3478?transport=tcp`], username, credential }];
 }
 

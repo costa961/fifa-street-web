@@ -1,0 +1,122 @@
+# FIFA Street web on a VPS shared with other games, whose one Caddy (in /srv/nfsu2) has ports 80 and 443. This adds
+# the site FIFA_HOST to that Caddy: the server of compose.shared.yml (in /srv/fifastreet, 127.0.0.1:8084, the friend's
+# page 8085), with the players of fifastreet-users.sh. Compose takes a Caddyfile whole, so the other games' sites
+# are repeated here as they are in compose.crashott.yml, and this file comes after it.
+#   in /srv/nfsu2: sh fifastreet-users.sh; in .env FIFA_HOST= and COMPOSE_FILE=...:compose.crashott.yml:compose.fifastreet.yml
+#   then  docker compose up -d caddy
+services:
+  caddy:
+    volumes:
+      - ./users-fifastreet.caddy:/etc/caddy/users-fifastreet.caddy:ro
+configs:
+  caddyfile:
+    content: |
+      {
+      	admin off
+      }
+      (game) {
+      	reverse_proxy 127.0.0.1:${NFSU2_HTTP_PORT:-8080} {
+      		header_up CF-Connecting-IP {client_ip}
+      		transport http {
+      			max_conns_per_host 63900
+      		}
+      	}
+      }
+      (gtasa) {
+      	reverse_proxy 127.0.0.1:${GTASA_HTTP_PORT:-8081}
+      }
+      (crashott) {
+      	reverse_proxy 127.0.0.1:${CRASHOTT_HTTP_PORT:-8082}
+      }
+      (fifastreet) {
+      	reverse_proxy 127.0.0.1:${FIFA_HTTP_PORT:-8084}
+      }
+      http://${NFSU2_HOST:-} {
+      	header -Server
+      	redir https://{host}{uri} 308
+      }
+      http://${GTASA_HOST:-} {
+      	header -Server
+      	redir https://{host}{uri} 308
+      }
+      http://${CRASHOTT_HOST:-} {
+      	header -Server
+      	redir https://{host}{uri} 308
+      }
+      http://${FIFA_HOST:-} {
+      	header -Server
+      	redir https://{host}{uri} 308
+      }
+      :80 {
+      	abort
+      }
+      :443 {
+      	abort
+      }
+      ${NFSU2_HOST:-} {
+      	import /etc/caddy/users.caddy
+      	header -Server
+      	header -Via
+      	handle_errors {
+      		header -Server
+      	}
+      }
+      ${GTASA_HOST:-} {
+      	import /etc/caddy/users-gtasa.caddy
+      	# the game module (about 150 MB) travels compressed
+      	encode {
+      		zstd
+      		gzip
+      		match {
+      			header Content-Type application/wasm
+      		}
+      	}
+      	header -Server
+      	header -Via
+      	handle_errors {
+      		header -Server
+      	}
+      }
+      ${CRASHOTT_HOST:-} {
+      	import /etc/caddy/users-crashott.caddy
+      	# the game module (about 35 MB) and the page travel compressed; the game files don't (range requests);
+      	# /net (the online co-op's WebSocket) goes through as it is
+      	encode {
+      		zstd
+      		gzip
+      		match {
+      			header Content-Type application/wasm
+      			header Content-Type text/*
+      			header Content-Type application/json
+      		}
+      	}
+      	header -Server
+      	header -Via
+      	header X-Robots-Tag "noindex, nofollow"
+      	handle_errors {
+      		header -Server
+      	}
+      }
+      ${FIFA_HOST:-} {
+      	# the friend's port of the game's server, which has no game files (tools/serve.mjs): no login
+      	@friend path /join /guest.js /api/rooms/*
+      	handle @friend {
+      		reverse_proxy 127.0.0.1:${FIFA_FRIEND_PORT:-8085}
+      	}
+      	import /etc/caddy/users-fifastreet.caddy
+      	# the module comes compressed from the game's server, the game's files travel as they are
+      	encode {
+      		zstd
+      		gzip
+      		match {
+      			header Content-Type text/html*
+      			header Content-Type text/javascript*
+      		}
+      	}
+      	header -Server
+      	header -Via
+      	header X-Robots-Tag "noindex, nofollow"
+      	handle_errors {
+      		header -Server
+      	}
+      }

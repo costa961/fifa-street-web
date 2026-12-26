@@ -29,6 +29,9 @@ On the server, in `/srv/fifastreet`:
 **Ports 80 and 443 already taken** by another Caddy: `docker compose -f compose.shared.yml up -d`, and
 `caddy-site.example` goes into that Caddy's configuration.
 
+**On the VPS shared with the other games** (one Caddy, in `/srv/nfsu2`, serves them all): `compose.fifastreet.yml` and
+`fifastreet-users.sh` go to `/srv/nfsu2/`; their first lines say what to run. `.env` in `/srv/fifastreet` then needs only `FIFA_HOST`, `FIFA_PUBLIC_IP`, `FIFA_TURN_SECRET` and `FIFA_GAME`.
+
 ## Playing
 
 - **Download game data** on the start page, once per browser: 4.6 GB. Without it every load waits for the server.

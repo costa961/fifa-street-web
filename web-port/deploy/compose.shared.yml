@@ -29,7 +29,10 @@ services:
       - --use-auth-secret
       - --static-auth-secret=${FIFA_TURN_SECRET}
       - --realm=${FIFA_HOST}
-      - --external-ip=${FIFA_PUBLIC_IP:?set FIFA_PUBLIC_IP in .env}
+      # one address: coturn would also take Docker's own networks
+      - --listening-ip=${FIFA_PRIVATE_IP:-${FIFA_PUBLIC_IP:?set FIFA_PUBLIC_IP in .env}}
+      - --relay-ip=${FIFA_PRIVATE_IP:-${FIFA_PUBLIC_IP}}
+      - --external-ip=${FIFA_PUBLIC_IP}/${FIFA_PRIVATE_IP:-${FIFA_PUBLIC_IP}}
       - --listening-port=3478
       - --min-port=49160
       - --max-port=49200
