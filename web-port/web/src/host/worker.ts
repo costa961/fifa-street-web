@@ -1,8 +1,9 @@
 // A game-thread worker: instantiates the module on the shared memory and parks until it gets the
 // process entry (_start) or a thread from wasi thread-spawn. The same contract as tools/run-node.mjs
-// (which came from GTA San Andreas web's runner), with the files over the local server (fs.ts).
+// (which came from GTA San Andreas web's runner), with the files over the server (fs.ts).
 // The descriptor table lives in a SharedArrayBuffer so every thread sees the same files.
 import * as fs from './fs';
+import { cacheDir, readComplete } from './gamecache';
 import { C_POOL, C_TID, FD_MAX, FD_PATH, FD_SZ, K_BUSY, K_DIR, K_FILE, K_FREE, POOL, PREOPENS, S_CLAIM, S_IDLE, S_MAIN, S_RUN,
   type WorkerInit, type ToPage } from './proto';
 
@@ -11,7 +12,8 @@ const E = { SUCCESS: 0, ACCES: 2, BADF: 8, EXIST: 20, INVAL: 28, IO: 29, ISDIR: 
 const post = (m: ToPage) => (self as unknown as Worker).postMessage(m);
 
 self.onmessage = async (ev: MessageEvent<WorkerInit>) => {
-  const { mod, memory, ctl: ctlBuf, fdt: fdtBuf, slot, cfg, ioPort, ioReply } = ev.data;
+  const { mod, memory, ctl: ctlBuf, fdt: fdtBuf, slot, cfg, tree, ioPort, ioReply } = ev.data;
+  fs.useTree(tree);
   fs.useIo(ioPort, ioReply);
   const ctl = new Int32Array(ctlBuf);
   const fdI = new Int32Array(fdtBuf), fdF = new Float64Array(fdtBuf), fdU = new Uint8Array(fdtBuf);
@@ -272,6 +274,16 @@ self.onmessage = async (ev: MessageEvent<WorkerInit>) => {
     const ns = (imports[im.module] ??= {});
     if (im.kind === 'function' && !(im.name in ns))
       ns[im.name] = (...a: unknown[]) => { post({ t: 'log', line: `[host] unimplemented import ${im.module}.${im.name}(${a.join(',')})`, tid }); return E.NOSYS; };
+  }
+  // The game files already in the browser's storage: read-only handles (every worker holds its own).
+  try {
+    const dir = await cacheDir();
+    await Promise.all(Object.entries(await readComplete(dir)).map(async ([name, f]) => {
+      const fh = await dir.getFileHandle(name) as unknown as { createSyncAccessHandle(o: { mode: string }): Promise<FileSystemSyncAccessHandle> };
+      fs.useLocal(name, await fh.createSyncAccessHandle({ mode: 'read-only' }), f.s);
+    }));
+  } catch (e) {
+    if (slot === 0) post({ t: 'log', line: `[host] game files in the browser's storage not usable: ${String(e)}`, tid });
   }
   const ex = (await WebAssembly.instantiate(mod, imports as WebAssembly.Imports)).exports as unknown as {
     _start(): void; wasi_thread_start(tid: number, arg: number): void;

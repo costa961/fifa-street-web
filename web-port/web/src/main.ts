@@ -1,8 +1,12 @@
 // The page: starts the game's workers on one shared memory, attaches the WebGPU executor, the sound
 // and the controllers when the game asks for them, and holds the start screen's settings.
 import { Executor } from './gpu/executor';
-import { ACTIONS, DEFAULT_BINDINGS, attachInput, keyName, keyboardPlayer, loadBindings, saveBindings, setKeyboardPlayer,
-  RESERVED_KEYS, type Action } from './input';
+import { attachInput } from './input';
+import { setupControls } from './controls';
+import { Friend } from './friend';
+import type { Room } from './room';
+import { cacheState, fmtBytes, loadTree } from './host/gamecache';
+import type { FromDownload, ToDownload } from './host/download-worker';
 import { exportSaves, importSaves } from './saves';
 import { C_INTS, C_POOL, C_TID, FD_MAX, FD_SZ, INITIAL_PAGES, MAX_PAGES, POOL, S_MAIN, type BootConfig, type ToPage } from './host/proto';
 import { IO_REPLY_BYTES } from './host/io-proto';
@@ -68,12 +72,27 @@ async function gpu(): Promise<GPUDevice> {
 }
 
 // ---- the game ----
+/** The module, kept in this browser until the server has another: too large for the browser's own cache. */
+async function gameModule(): Promise<Response> {
+  const url = '/fifastreet.wasm', tag = (await fetch(url, { method: 'HEAD' })).headers.get('ETag');
+  const cache = await caches.open('module').catch(() => null);
+  const kept = await cache?.match(url);
+  if (kept && tag && kept.headers.get('ETag') === tag) return kept;
+  await cache?.delete(url);
+  const got = await fetch(url, { cache: 'no-store' });
+  if (!got.ok) throw new Error(`The game module did not load (HTTP ${got.status}).`);
+  // the copy is written while this one compiles; without room for it, the next start downloads again
+  void cache?.put(url, got.clone()).catch(e => log(`[page] module not kept: ${String(e)}`));
+  return got;
+}
+
 async function start(audio: AudioContext) {
   if (!crossOriginIsolated) throw new Error('The page must be served by tools/serve.mjs (cross-origin isolation is missing).');
   status('Loading the game (the first time takes longer)...');
+  const sound = audio.createMediaStreamDestination();   // the friend's copy of the sound
   const device = await gpu();
   const context = canvas.getContext('webgpu') as GPUCanvasContext;
-  const mod = await WebAssembly.compileStreaming(fetch('/fifastreet.wasm'));
+  const [mod, tree] = await Promise.all([WebAssembly.compileStreaming(gameModule()), loadTree()]);
   const memory = new WebAssembly.Memory({ initial: INITIAL_PAGES, maximum: MAX_PAGES, shared: true });
   const ctlBuf = new SharedArrayBuffer(C_INTS * 4), fdt = new SharedArrayBuffer(FD_MAX * FD_SZ);
   const ctl = new Int32Array(ctlBuf);
@@ -101,11 +120,12 @@ async function start(audio: AudioContext) {
           try {
             executor = new Executor({ device, context, canvas, memory, ctlPtr: m.ctl, log });
             followCanvasSize(executor);
+            friend.start(canvas, sound.stream);
             countFps(() => executor?.framesPresented ?? 0);
           } catch (e) { fail(String(e)); }
           break;
-        case 'input': attachInput(memory, m.block, log); break;
-        case 'audio': (window as unknown as { gameAudio: number }).gameAudio = m.ring; playSound(audio, memory, m.ring).catch(e => log(`[audio] no sound: ${String(e)}`)); break;
+        case 'input': attachInput(memory, m.block, log, friend); break;
+        case 'audio': (window as unknown as { gameAudio: number }).gameAudio = m.ring; playSound(audio, sound, memory, m.ring).catch(e => log(`[audio] no sound: ${String(e)}`)); break;
         case 'trap': fail(`The game stopped (thread ${m.tid}): ${m.message}`); log(m.stack); executor?.stop(); break;
         case 'exit': fail(`The game ended (${m.code}). Reload the page to start again.`); executor?.stop(); break;
       }
@@ -116,7 +136,7 @@ async function start(audio: AudioContext) {
       worker.onmessage = (ev: MessageEvent<ToPage>) => onMessage(ev.data);
       const channel = new MessageChannel();
       io.postMessage({ t: 'port', port: channel.port2 }, [channel.port2]);
-      worker.postMessage({ mod, memory, ctl: ctlBuf, fdt, slot, cfg, ioPort: channel.port1, ioReply: new SharedArrayBuffer(IO_REPLY_BYTES) },
+      worker.postMessage({ mod, memory, ctl: ctlBuf, fdt, slot, cfg, tree, ioPort: channel.port1, ioReply: new SharedArrayBuffer(IO_REPLY_BYTES) },
         [channel.port1]);
     }
   });
@@ -132,10 +152,12 @@ async function start(audio: AudioContext) {
   Atomics.notify(ctl, C_POOL);
 }
 
-async function playSound(audio: AudioContext, memory: WebAssembly.Memory, ring: number) {
+async function playSound(audio: AudioContext, copy: AudioNode, memory: WebAssembly.Memory, ring: number) {
   await audio.audioWorklet.addModule(new URL('./audio-worklet.js', import.meta.url));
-  new AudioWorkletNode(audio, 'game-audio', { numberOfInputs: 0, outputChannelCount: [2],
-    processorOptions: { buffer: memory.buffer, ring } }).connect(audio.destination);
+  const node = new AudioWorkletNode(audio, 'game-audio', { numberOfInputs: 0, outputChannelCount: [2],
+    processorOptions: { buffer: memory.buffer, ring } });
+  node.connect(audio.destination);
+  node.connect(copy);
   await audio.resume();
   log(`[audio] playing at ${audio.sampleRate} Hz`);
 }
@@ -180,36 +202,91 @@ window.addEventListener('keydown', e => {
 });
 stageEl.addEventListener('dblclick', toggleFullscreen);
 
-// ---- controls ----
-const dialog = $<HTMLDialogElement>('controlsDlg'), table = $('keytable'), player2 = $<HTMLInputElement>('keyboardP2');
-let bindings = loadBindings();
-let waiting: Action | null = null;
-function drawControls() {
-  table.replaceChildren(...ACTIONS.flatMap(([action, label]) => {
-    const name = document.createElement('span'), button = document.createElement('button');
-    name.textContent = label;
-    button.className = waiting === action ? 'secondary waiting' : 'secondary';
-    button.textContent = waiting === action ? 'Press a key' : keyName(bindings[action]);
-    button.setAttribute('aria-label', `${label}: ${button.textContent}`);
-    button.onclick = () => { waiting = action; drawControls(); };
-    return [name, button];
-  }));
+setupControls();
+
+// ---- the game's files in this browser (host/download-worker.ts); on this computer's own server they already are here ----
+const dataText = $('dataText'), dataBar = $<HTMLProgressElement>('dataBar'), downloadBtn = $<HTMLButtonElement>('download');
+let downloader: Worker | null = null;
+async function showData(problem = '') {
+  const { have, total } = await cacheState();
+  downloadBtn.hidden = have >= total;
+  downloadBtn.textContent = have ? 'Resume download' : 'Download game data';
+  dataText.textContent = problem || (have >= total ? `Game data downloaded (${fmtBytes(total)}).`
+    : have ? `${fmtBytes(have)} of ${fmtBytes(total)} downloaded.`
+    : `Download the game data (${fmtBytes(total)}) once, or every load waits for the server.`);
 }
-dialog.addEventListener('keydown', e => {
-  if (!waiting) return;
+downloadBtn.onclick = async () => {
+  const tell = (m: ToDownload) => downloader?.postMessage(m);
+  if (downloader) return tell({ t: 'stop' });
+  await navigator.storage.persist?.().catch(() => false);
+  const [{ have, total }, room] = await Promise.all([cacheState(), navigator.storage.estimate()]);
+  const free = (room.quota ?? Infinity) - (room.usage ?? 0);
+  if (free < total - have) return void showData(`Not enough room in the browser's storage: ${fmtBytes(total - have)} needed, ${fmtBytes(Math.max(0, free))} free.`);
+  downloader = new Worker(new URL('./host/download-worker.js', import.meta.url), { type: 'module', name: 'download' });
+  play.disabled = true;
+  dataBar.hidden = false;
+  downloadBtn.textContent = 'Stop';
+  const finish = (problem?: string) => {
+    downloader?.terminate();
+    downloader = null;
+    play.disabled = false;
+    dataBar.hidden = true;
+    void showData(problem);
+  };
+  downloader.onmessage = (ev: MessageEvent<FromDownload>) => {
+    const m = ev.data;
+    if (m.t === 'progress') {
+      dataBar.max = m.total;
+      dataBar.value = m.have;
+      dataText.textContent = `Downloading: ${fmtBytes(m.have)} of ${fmtBytes(m.total)}`;
+    } else finish(m.t === 'error' ? `The download stopped: ${m.msg}` : undefined);
+  };
+  tell({ t: 'start' });
+};
+if (!['localhost', '127.0.0.1'].includes(location.hostname)) {
+  $('data').hidden = false;
+  showData().catch(e => { dataText.textContent = String((e as Error)?.message ?? e); });
+}
+
+// ---- a friend over the network (friend.ts): the room stays the same when this page is reloaded ----
+let hushed = 0;
+const friend = new Friend(s => {
+  log(`[friend] ${s}`);
+  status(s);
+  clearTimeout(hushed);
+  hushed = window.setTimeout(() => { if (statusEl.textContent === s) status(''); }, 6000);
+}, log, () => showInvite(false));
+const friendDlg = $<HTMLDialogElement>('friendDlg'), friendForm = $<HTMLFormElement>('friendForm'), friendError = $('friendError');
+const invite = $<HTMLInputElement>('invite');
+function showInvite(open: boolean) {
+  $('invited').hidden = !open;
+  $('openRoom').hidden = open;
+  $('copyInvite').textContent = 'Copy';
+}
+async function openRoom() {
+  let old: Partial<Room> = {};
+  try { old = JSON.parse(sessionStorage.getItem('fifastreet-room') ?? '{}') as Partial<Room>; } catch { /* a new room */ }
+  const { room, key } = await friend.open(old);
+  sessionStorage.setItem('fifastreet-room', JSON.stringify({ room, key }));
+  invite.value = `${location.origin}/join#${room}`;
+  showInvite(true);
+}
+friendForm.onsubmit = e => {
   e.preventDefault();
-  if (RESERVED_KEYS.has(e.code)) return;
-  for (const [other] of ACTIONS) if (other !== waiting && bindings[other] === e.code) bindings[other] = bindings[waiting];
-  bindings[waiting] = e.code;
-  waiting = null;
-  saveBindings(bindings);
-  drawControls();
-});
-player2.checked = keyboardPlayer() === 2;
-player2.onchange = () => setKeyboardPlayer(player2.checked ? 2 : 1);
-$('controls').onclick = () => { waiting = null; drawControls(); dialog.showModal(); };
-$('controlsReset').onclick = () => { bindings = { ...DEFAULT_BINDINGS }; saveBindings(bindings); waiting = null; drawControls(); };
-$('controlsClose').onclick = () => dialog.close();
+  if (!$('invited').hidden) return;   // Enter with the link already there
+  friendError.textContent = '';
+  openRoom().catch(err => { friendError.textContent = (err as Error).message; });
+};
+$('friend').onclick = () => friendDlg.showModal();
+$('friendClose').onclick = () => friendDlg.close();
+$('copyInvite').onclick = () => {
+  invite.select();
+  navigator.clipboard.writeText(invite.value).then(() => { $('copyInvite').textContent = 'Copied'; }, () => {});
+};
+// only on a server that has rooms (deploy/)
+fetch('/api/rooms').then(r => { $('friend').hidden = !r.ok; }, () => {});
+// reloaded with a room open: back in it, so that the friend's page finds the game again
+if (sessionStorage.getItem('fifastreet-room')) openRoom().catch(e => log(`[friend] ${(e as Error).message}`));
 
 // ---- saves ----
 $('exportSaves').onclick = async () => {

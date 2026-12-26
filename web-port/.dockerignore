@@ -1,5 +1,8 @@
 *
 !tools/serve.mjs
+!tools/rooms.mjs
 !web
+!out/deploy/fifastreet.wasm
+!out/deploy/fifastreet.wasm.zst
 web/node_modules
 web/dist

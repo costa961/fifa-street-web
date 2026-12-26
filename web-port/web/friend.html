@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Join the match</title>
+<style>
+  :root { color-scheme: dark; --bg: #0c0e10; --panel: #15181b; --line: #30363b; --fg: #eceeee; --muted: #99a1a6; --accent: #d7f03c; }
+  [hidden] { display: none !important; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); font: 15px/1.45 system-ui, sans-serif; }
+  #stage { position: fixed; inset: 0; background: #000; }
+  video { width: 100%; height: 100%; object-fit: contain; display: block; }
+  #start { min-height: 100%; box-sizing: border-box; display: grid; place-content: center; gap: 22px; padding: 24px 24px 56px; width: min(440px, 100%); margin: auto; }
+  h1 { margin: 0; font-size: 40px; line-height: 1; font-weight: 800; letter-spacing: -0.02em; }
+  h2 { margin: 0 0 12px; font-size: 18px; }
+  p { margin: 0; color: var(--muted); }
+  button, select { font: inherit; color: inherit; border-radius: 6px; border: 1px solid var(--line); background: var(--panel); padding: 8px 14px; }
+  button { cursor: pointer; }
+  button:hover:not(:disabled) { border-color: var(--muted); }
+  button:disabled, select:disabled { opacity: 0.5; cursor: default; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  #join { background: var(--accent); border-color: var(--accent); color: #14170a; font-weight: 700; font-size: 18px; padding: 14px; }
+  .settings { display: grid; grid-template-columns: 1fr auto; gap: 10px 16px; align-items: center; }
+  .settings input, dialog input[type=checkbox] { width: 18px; height: 18px; accent-color: var(--accent); }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; }
+  #status { position: fixed; left: 16px; right: 16px; bottom: 14px; color: var(--muted); pointer-events: none; }
+  #status.error { color: #ffb4a4; }
+  dialog { background: var(--panel); color: var(--fg); border: 1px solid var(--line); border-radius: 8px; padding: 20px; width: min(420px, calc(100% - 72px)); }
+  dialog::backdrop { background: #000a; }
+  .keytable { display: grid; grid-template-columns: 1fr auto; gap: 6px 16px; align-items: center; max-height: 55vh; overflow-y: auto; padding: 4px; }
+  .keytable button { min-width: 112px; padding: 5px 10px; }
+  .keytable .waiting { border-color: var(--accent); color: var(--accent); }
+  .check { display: flex; gap: 10px; align-items: center; margin: 14px 0; }
+  #fps { position: fixed; top: 10px; left: 10px; font: 600 14px/1 ui-monospace, monospace; background: #000a; padding: 5px 8px; border-radius: 4px; pointer-events: none; }
+</style>
+</head>
+<body>
+<main id="start">
+  <h1>Join the match</h1>
+  <p>The game runs on your friend's computer. You see it here and play as controller 2.</p>
+  <button id="join">Join</button>
+  <div class="settings">
+    <label for="showStats">Show frame rate and delay</label>
+    <input type="checkbox" id="showStats">
+  </div>
+  <div class="row"><button id="controls">Controls</button></div>
+  <p>A gamepad works as soon as you press a button on it. Press F for full screen.</p>
+</main>
+<div id="stage" hidden><video id="video" autoplay playsinline muted></video><div id="fps" hidden></div></div>
+<div id="status" role="status"></div>
+<dialog id="controlsDlg" aria-labelledby="controlsTitle">
+  <h2 id="controlsTitle">Keyboard controls</h2>
+  <div class="keytable" id="keytable"></div>
+  <div class="row"><button id="controlsClose">Done</button><button id="controlsReset">Reset</button></div>
+</dialog>
+<script type="module" src="./guest.js"></script>
+</body>
+</html>

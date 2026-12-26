@@ -158,7 +158,36 @@ export interface GameInput {
   detach(): void;
 }
 
-export function attachInput(memory: WebAssembly.Memory, block: number, log: (s: string) => void): GameInput {
+/** A controller that isn't on this computer (friend.ts): it plays as controller 2, the local ones after it move up. */
+export interface RemotePad {
+  /** null: nobody there. */
+  state(): PadState | null;
+  rumble(strong: number, weak: number): void;
+}
+
+function vibrate(g: Gamepad | null | undefined, strong: number, weak: number) {
+  const act = g?.vibrationActuator as (GamepadHapticActuator & { playEffect?: Function }) | undefined;
+  if (act?.playEffect && (strong || weak))
+    act.playEffect('dual-rumble', { duration: 100, strongMagnitude: strong / 65535, weakMagnitude: weak / 65535 }).catch(() => {});
+}
+
+/** One player's buttons without a game here (guest.ts): the first gamepad and the keyboard, every frame and at every key. */
+export function attachPad(send: (p: PadState) => void): { rumble(strong: number, weak: number): void } {
+  const bindings = loadBindings(), padBindings = loadPadBindings(), keys = new Set<string>(), handled = keyboardKeys(bindings);
+  const gamepad = () => (navigator.getGamepads?.() ?? []).find(g => g?.connected);
+  const now = () => {
+    const g = gamepad();
+    send(addKeyboard(g ? gamepadState(g, padBindings) : [1, 0, 0, 0, 0, 0, 0, 0], keys, bindings));
+  };
+  window.addEventListener('keydown', e => { if (handled(e.code)) { e.preventDefault(); if (!e.repeat) { keys.add(e.code); now(); } } });
+  window.addEventListener('keyup', e => { if (keys.delete(e.code)) now(); });
+  window.addEventListener('blur', () => { keys.clear(); now(); });
+  const frame = () => { now(); requestAnimationFrame(frame); };
+  requestAnimationFrame(frame);
+  return { rumble: (strong, weak) => vibrate(gamepad(), strong, weak) };
+}
+
+export function attachInput(memory: WebAssembly.Memory, block: number, log: (s: string) => void, remote?: RemotePad): GameInput {
   const bindings = loadBindings();
   const padBindings = loadPadBindings();
   const keyboardAsPlayer2 = keyboardPlayer() === 2;
@@ -213,6 +242,11 @@ export function attachInput(memory: WebAssembly.Memory, block: number, log: (s: 
       out.push(pad);
       rumble.push(g);
     }
+    const far = remote?.state() ?? null;
+    if (far) {
+      out.splice(1, 0, paused || blocked ? [1, 0, 0, 0, 0, 0, 0, 0] : far);
+      rumble.splice(1, 0, undefined);
+    }
     Atomics.add(i32, 1, 1);   // odd: writing
     for (let p = 0; p < 4; p++) {
       const o = p * PAD_BYTES, [connected, buttons, lt, rt, lx, ly, rx, ry] = out[p];
@@ -226,9 +260,7 @@ export function attachInput(memory: WebAssembly.Memory, block: number, log: (s: 
     // the game's rumble (XamInputSetState) to the gamepads
     for (let p = 0; p < 4; p++) {
       const o = p * PAD_BYTES, vl = dv.getUint16(o + 16, true), vr = dv.getUint16(o + 18, true);
-      const act = rumble[p]?.vibrationActuator as (GamepadHapticActuator & { playEffect?: Function }) | undefined;
-      if (act?.playEffect && (vl || vr))
-        act.playEffect('dual-rumble', { duration: 100, strongMagnitude: vl / 65535, weakMagnitude: vr / 65535 }).catch(() => {});
+      if (far && p === 1) { if (vl || vr) remote!.rumble(vl, vr); } else vibrate(rumble[p], vl, vr);
     }
 
     requestAnimationFrame(frame);

@@ -1,0 +1,53 @@
+# The same without Caddy, for a server whose ports 80 and 443 another reverse proxy already has: the game listens
+# on 127.0.0.1:8084 (FIFA_HTTP_PORT), the friend's page on 8085 (FIFA_FRIEND_PORT), and caddy-site.example is the site to add to that proxy, login included.
+#   docker compose -f compose.shared.yml up -d
+name: fifastreet-web
+services:
+  game:
+    image: ${FIFA_IMAGE:-fifastreet-web:latest}
+    restart: unless-stopped
+    ports: ["127.0.0.1:${FIFA_HTTP_PORT:-8084}:8080", "127.0.0.1:${FIFA_FRIEND_PORT:-8085}:8081"]
+    volumes:
+      - ${FIFA_GAME:-./game}:/game:ro
+    environment:
+      TURN_HOST: ${FIFA_HOST:?set FIFA_HOST in .env}
+      TURN_SECRET: ${FIFA_TURN_SECRET:?set FIFA_TURN_SECRET in .env (openssl rand -hex 32)}
+    # nothing to write, no capabilities
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging: { driver: local }
+
+  # Carries a match when the two players' routers refuse a direct connection. Only with a password the game's
+  # server hands out for a room, and never towards this server's private networks.
+  turn:
+    image: coturn/coturn:4.7-alpine
+    restart: unless-stopped
+    network_mode: host
+    command:
+      - --log-file=stdout
+      - --use-auth-secret
+      - --static-auth-secret=${FIFA_TURN_SECRET}
+      - --realm=${FIFA_HOST}
+      - --external-ip=${FIFA_PUBLIC_IP:?set FIFA_PUBLIC_IP in .env}
+      - --listening-port=3478
+      - --min-port=49160
+      - --max-port=49200
+      - --user-quota=12
+      - --total-quota=40
+      - --no-cli
+      - --no-tls
+      - --no-dtls
+      - --no-tcp-relay
+      - --no-multicast-peers
+      - --denied-peer-ip=0.0.0.0-0.255.255.255
+      - --denied-peer-ip=10.0.0.0-10.255.255.255
+      - --denied-peer-ip=100.64.0.0-100.127.255.255
+      - --denied-peer-ip=127.0.0.0-127.255.255.255
+      - --denied-peer-ip=169.254.0.0-169.254.255.255
+      - --denied-peer-ip=172.16.0.0-172.31.255.255
+      - --denied-peer-ip=192.168.0.0-192.168.255.255
+      - --denied-peer-ip=::1
+      - --denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+      - --denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+    logging: { driver: local }

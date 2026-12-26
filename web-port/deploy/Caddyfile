@@ -1,0 +1,35 @@
+# Caddy in front of the game (compose.yml): HTTPS for FIFA_HOST with a certificate it gets and renews by itself,
+# and the login. users.caddy is written at each start by caddy-entry.sh from FIFA_USERS (.env): a player's cookie
+# goes straight to the game, anyone else is asked for a name and a password (once: then the cookie, for a year).
+#
+# PRIVATE: whoever gets past the login can download your game's files and the module recompiled from it.
+# Without the login there is only the friend's page: a room's picture, for who has its link.
+{
+	admin off
+}
+(game) {
+	reverse_proxy game:8080
+}
+{$FIFA_HOST} {
+	# the friend's port of the game's server, which has no game files (tools/serve.mjs)
+	@friend path /join /guest.js /api/rooms/*
+	handle @friend {
+		reverse_proxy game:8081
+	}
+	import /etc/caddy/users.caddy
+	# the module comes compressed from the game's server, the game's files travel as they are
+	encode {
+		zstd
+		gzip
+		match {
+			header Content-Type text/html*
+			header Content-Type text/javascript*
+		}
+	}
+	header -Server
+	header -Via
+	header X-Robots-Tag "noindex, nofollow"
+	handle_errors {
+		header -Server
+	}
+}

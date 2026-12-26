@@ -9,7 +9,7 @@ RUN npx tsc -p . && node build.mjs
 
 FROM node:24-alpine
 WORKDIR /app
-COPY tools/serve.mjs tools/
+COPY tools/serve.mjs tools/rooms.mjs tools/
 COPY --from=page /web/dist web/dist
 USER node
 EXPOSE 8080

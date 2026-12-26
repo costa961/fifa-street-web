@@ -1,0 +1,74 @@
+# FIFA Street in the browser on a PRIVATE server of your own (README.md): the game's server (the image of
+# build.sh), Caddy in front of it for HTTPS and the login, and a TURN server for matches with a friend.
+#   cp .env.example .env      # then fill it in
+#   docker compose up -d && docker compose logs -f
+name: fifastreet-web
+services:
+  caddy:
+    image: caddy:2.11-alpine
+    restart: unless-stopped
+    ports: ["80:80", "443:443", "443:443/udp"]
+    entrypoint: ["/bin/sh", "/etc/caddy/entry.sh"]
+    environment:
+      FIFA_HOST: ${FIFA_HOST:?set FIFA_HOST in .env}
+      FIFA_USERS: ${FIFA_USERS:?set FIFA_USERS in .env (name:password name:password)}
+      FIFA_COOKIE_SECRET: ${FIFA_COOKIE_SECRET:?set FIFA_COOKIE_SECRET in .env (openssl rand -hex 32)}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./caddy-entry.sh:/etc/caddy/entry.sh:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on: [game]
+    logging: { driver: local }
+
+  game:
+    image: ${FIFA_IMAGE:-fifastreet-web:latest}
+    restart: unless-stopped
+    volumes:
+      - ${FIFA_GAME:-./game}:/game:ro
+    environment:
+      TURN_HOST: ${FIFA_HOST:?set FIFA_HOST in .env}
+      TURN_SECRET: ${FIFA_TURN_SECRET:?set FIFA_TURN_SECRET in .env (openssl rand -hex 32)}
+    # nothing to write, no capabilities
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging: { driver: local }
+
+  # Carries a match when the two players' routers refuse a direct connection. Only with a password the game's
+  # server hands out for a room, and never towards this server's private networks.
+  turn:
+    image: coturn/coturn:4.7-alpine
+    restart: unless-stopped
+    network_mode: host
+    command:
+      - --log-file=stdout
+      - --use-auth-secret
+      - --static-auth-secret=${FIFA_TURN_SECRET}
+      - --realm=${FIFA_HOST}
+      - --external-ip=${FIFA_PUBLIC_IP:?set FIFA_PUBLIC_IP in .env}
+      - --listening-port=3478
+      - --min-port=49160
+      - --max-port=49200
+      - --user-quota=12
+      - --total-quota=40
+      - --no-cli
+      - --no-tls
+      - --no-dtls
+      - --no-tcp-relay
+      - --no-multicast-peers
+      - --denied-peer-ip=0.0.0.0-0.255.255.255
+      - --denied-peer-ip=10.0.0.0-10.255.255.255
+      - --denied-peer-ip=100.64.0.0-100.127.255.255
+      - --denied-peer-ip=127.0.0.0-127.255.255.255
+      - --denied-peer-ip=169.254.0.0-169.254.255.255
+      - --denied-peer-ip=172.16.0.0-172.31.255.255
+      - --denied-peer-ip=192.168.0.0-192.168.255.255
+      - --denied-peer-ip=::1
+      - --denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+      - --denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+    logging: { driver: local }
+
+volumes:
+  caddy-data:
+  caddy-config:

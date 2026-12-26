@@ -16,6 +16,7 @@ export const INITIAL_PAGES = 8192, MAX_PAGES = 65536;
 
 export interface BootConfig { args: string[]; env: Record<string, string>; }
 
+import type { GameTree } from './gamecache';
 export interface WorkerInit {
   mod: WebAssembly.Module;
   memory: WebAssembly.Memory;
@@ -23,6 +24,7 @@ export interface WorkerInit {
   fdt: SharedArrayBuffer;
   slot: number;
   cfg: BootConfig;
+  tree: GameTree;
   /** the I/O worker (io-worker.ts): this worker's port to it and its reply block */
   ioPort: MessagePort;
   ioReply: SharedArrayBuffer;

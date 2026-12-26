@@ -22,7 +22,7 @@
   #play { background: var(--accent); border-color: var(--accent); color: #14170a; font-weight: 700; font-size: 18px; padding: 14px; }
   .settings { display: grid; grid-template-columns: 1fr auto; gap: 10px 16px; align-items: center; }
   .settings select { min-width: 170px; }
-  .settings input, dialog input { width: 18px; height: 18px; accent-color: var(--accent); }
+  .settings input, dialog input[type=checkbox] { width: 18px; height: 18px; accent-color: var(--accent); }
   .row { display: flex; gap: 8px; flex-wrap: wrap; }
   #status { position: fixed; left: 16px; right: 16px; bottom: 14px; color: var(--muted); pointer-events: none; }
   #status.error { color: #ffb4a4; }
@@ -32,6 +32,12 @@
   .keytable { display: grid; grid-template-columns: 1fr auto; gap: 6px 16px; align-items: center; max-height: 55vh; overflow-y: auto; padding: 4px; }
   .keytable button { min-width: 112px; padding: 5px 10px; }
   .keytable .waiting { border-color: var(--accent); color: var(--accent); }
+  #data { display: grid; gap: 10px; justify-items: start; }
+  progress { width: 100%; accent-color: var(--accent); }
+  .fields { display: grid; gap: 6px; margin-top: 14px; }
+  .fields input { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; min-width: 0; flex: 1; }
+  .fields .row { margin-top: 6px; }
+  .error { color: #ffb4a4; }
   .check { display: flex; gap: 10px; align-items: center; margin: 14px 0; }
 </style>
 </head>
@@ -39,6 +45,11 @@
 <main id="start">
   <h1>FIFA Street</h1>
   <button id="play">Play</button>
+  <div id="data" hidden>
+    <p id="dataText"></p>
+    <progress id="dataBar" hidden></progress>
+    <button id="download" hidden>Download game data</button>
+  </div>
   <div class="settings">
     <label for="language">Language</label>
     <select id="language"><option value="1">English</option><option value="6">Italiano</option><option value="4">Français</option><option value="3">Deutsch</option><option value="5">Español</option></select>
@@ -50,6 +61,7 @@
     <input type="checkbox" id="showFps">
   </div>
   <div class="row">
+    <button id="friend" hidden>Play with a friend</button>
     <button id="controls">Controls</button>
     <button id="exportSaves">Export saves</button>
     <button id="importSaves">Import saves</button>
@@ -65,6 +77,18 @@
   <div class="keytable" id="keytable"></div>
   <label class="check"><input type="checkbox" id="keyboardP2"> With a gamepad connected, the keyboard plays as player 2</label>
   <div class="row"><button id="controlsClose">Done</button><button id="controlsReset">Reset</button></div>
+</dialog>
+<dialog id="friendDlg" aria-labelledby="friendTitle">
+  <h2 id="friendTitle">Play with a friend</h2>
+  <p>The game runs here. Your friend sees it in their browser and plays as controller 2.</p>
+  <form id="friendForm" class="fields">
+    <div id="invited" hidden>
+      <label for="invite">Send this link to your friend, then press Play</label>
+      <div class="row"><input type="text" id="invite" readonly><button type="button" id="copyInvite">Copy</button></div>
+    </div>
+    <p id="friendError" class="error" role="alert"></p>
+    <div class="row"><button id="openRoom">Create link</button><button type="button" id="friendClose">Done</button></div>
+  </form>
 </dialog>
 <script type="module" src="./main.js"></script>
 </body>

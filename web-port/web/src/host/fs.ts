@@ -1,10 +1,12 @@
 // The game's files for a worker. Paths are "<root>/<relative path>":
-// - "game" (read-only): the local server's file API (tools/serve.mjs) with synchronous XHRs, through
-//   a small cache of 1 MB blocks per worker;
+// - "game" (read-only): the copy downloaded into the browser's storage when there is one (gamecache.ts,
+//   opened by the worker before the game starts), else the server's file API (tools/serve.mjs) with
+//   synchronous XHRs, through a small cache of 1 MB blocks per worker;
 // - "userdata" (saves, settings, caches): the browser's storage, through the I/O worker (io-worker.ts),
 //   which this worker waits for on its reply block.
 
 import { IO_EACCES, IO_EEXIST, IO_ENOENT, IO_ENOTEMPTY, IO_OK, IO_TEXT_AT, type IoRequest } from './io-proto';
+import { cacheName, type GameTree } from './gamecache';
 
 export class FsError extends Error {
   constructor(public code: 'ENOENT' | 'EEXIST' | 'EACCES' | 'ENOTEMPTY' | 'EIO') { super(code); }
@@ -16,7 +18,7 @@ export interface DirEntry { name: string; type: 'file' | 'dir'; size: number; }
 const BLOCK = 1 << 20;
 const CACHE_BLOCKS = 8;
 
-// ---- the local server (game files not downloaded) ----
+// ---- the server (game files not downloaded) ----
 
 function url(p: string, query = ''): string {
   return `/fs/${p.split('/').map(encodeURIComponent).join('/')}${query}`;
@@ -34,11 +36,47 @@ function request(method: string, p: string, query = '', body?: Uint8Array, heade
 }
 
 const blocks = new Map<string, Uint8Array>();  // "<path>#<block>" -> bytes, insertion order = age
-const sizes = new Map<string, number>();
 
 function readRange(p: string, pos: number, len: number): Uint8Array {
   const xhr = request('GET', p, '', undefined, { Range: `bytes=${pos}-${pos + len - 1}` }, true);
   return new Uint8Array(xhr.response as ArrayBuffer);
+}
+
+// ---- the game files downloaded into the browser's storage ----
+
+interface Local { h: FileSystemSyncAccessHandle; size: number }
+const local = new Map<string, Local>();
+let scratch = new Uint8Array(1 << 20);
+
+export function useLocal(name: string, h: FileSystemSyncAccessHandle, size: number) {
+  local.set(name, { h, size });
+}
+const localOf = (p: string) => local.size && p.startsWith('game/') ? local.get(cacheName(p.slice(5))) : undefined;
+
+// ---- the game folder's names and small files (gamecache.ts loadTree) ----
+
+interface Node extends Stat { name: string; at?: number; inside: Node[] }
+const nodes = new Map<string, Node>();   // by path, lower case: the game's names are case-insensitive
+let small = new Uint8Array(0);
+
+export function useTree(tree: GameTree) {
+  small = new Uint8Array(tree.small as unknown as ArrayBuffer);
+  const add = (p: string, type: Stat['type'], size: number, mtimeMs: number, at?: number): Node => {
+    const known = nodes.get(p.toLowerCase());
+    if (known) return known;
+    const cut = p.lastIndexOf('/'), n: Node = { name: p.slice(cut + 1), type, size, mtimeMs, ino: nodes.size + 1000, at, inside: [] };
+    nodes.set(p.toLowerCase(), n);
+    if (cut > 0) add(p.slice(0, cut), 'dir', 0, 0).inside.push(n);
+    return n;
+  };
+  add('game', 'dir', 0, 0);
+  for (const f of tree.files) add(`game/${f.p}`, 'file', f.s, f.m, f.at);
+}
+const isGame = (p: string) => p === 'game' || p.startsWith('game/');
+function node(p: string): Node {
+  const n = nodes.get(p.split('/').filter(s => s && s !== '.').join('/').toLowerCase());
+  if (!n) throw new FsError('ENOENT');
+  return n;
 }
 
 // ---- userdata, through the I/O worker ----
@@ -72,25 +110,39 @@ function ioCall(r: Omit<IoRequest, 'reply'>): [number, string] {
 // ---- the file calls of worker.ts ----
 
 export function stat(p: string): Stat {
+  if (isGame(p)) { const { type, size, mtimeMs, ino } = node(p); return { type, size, mtimeMs, ino }; }
   if (isUserData(p)) return JSON.parse(ioCall({ op: 'stat', path: p })[1]) as Stat;
   return JSON.parse(request('GET', p, '?op=stat').responseText) as Stat;
 }
 
 export function list(p: string): DirEntry[] {
+  if (isGame(p)) return node(p).inside.map(({ name, type, size }) => ({ name, type, size }));
   if (isUserData(p)) return JSON.parse(ioCall({ op: 'list', path: p })[1]) as DirEntry[];
   return JSON.parse(request('GET', p, '?op=list').responseText) as DirEntry[];
 }
 
 /** Reads up to dst.length bytes at pos into dst (a view of the wasm memory); returns the count. */
 export function read(p: string, pos: number, dst: Uint8Array): number {
+  const l = localOf(p);
+  if (l) {
+    // a sync access handle doesn't read into shared memory: through a buffer of its own
+    if (scratch.length < dst.length) scratch = new Uint8Array(dst.length);
+    const view = scratch.subarray(0, dst.length), n = l.h.read(view, { at: pos });
+    dst.set(view.subarray(0, n));
+    return n;
+  }
   if (isUserData(p)) return ioCall({ op: 'read', path: p, pos, addr: dst.byteOffset, len: dst.length })[0];
   if (!p.startsWith('game/')) {
     const got = readRange(p, pos, dst.length);
     dst.set(got);
     return got.length;
   }
-  let size = sizes.get(p);
-  if (size === undefined) { size = stat(p).size; sizes.set(p, size); }
+  const { size, at: kept } = node(p);
+  if (kept !== undefined) {
+    const n = Math.max(0, Math.min(dst.length, size - pos));
+    dst.set(small.subarray(kept + pos, kept + pos + n));
+    return n;
+  }
   let done = 0;
   while (done < dst.length && pos + done < size) {
     const at = pos + done, b = Math.floor(at / BLOCK), key = `${p}#${b}`;

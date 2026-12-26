@@ -34,7 +34,19 @@ Keyboard: WASD left stick, Enter or Space = A, K = B, J = X, I = Y, Esc = Start,
 On a laptop's integrated Radeon 860M: 60 fps in menus, 40 to 48 in a match at 720p, 21 to 25 at 1080p.
 
 Known problems: short gaps in the sound during a match when the machine is busy; now and then the whole
-crowd is black for a match; online play is not connected.
+crowd is black for a match; the game's own online modes are not connected (EA's servers are gone).
+
+## On a private server, and with a friend
+
+[`deploy/`](deploy/README.md) puts the page, the module and your game files on a server of your own, behind HTTPS and
+a login. There, **Play with a friend** gives a link: the friend sees the host's game in their browser and plays as
+controller 2 in the local two-player match.
+
+| Part | Where |
+| --- | --- |
+| Rooms and connection messages | `tools/rooms.mjs` |
+| Host's side / friend's side | `web/src/friend.ts` / `web/src/guest.ts`, both on `web/src/room.ts` |
+| Game files kept in the browser | `web/src/host/gamecache.ts`, `web/src/host/download-worker.ts` |
 
 ## Finding rendering problems
 
