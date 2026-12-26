@@ -10,3 +10,6 @@ export const IO_OK = 0, IO_ENOENT = 1, IO_EEXIST = 2, IO_ENOTEMPTY = 3, IO_EIO =
 /** A reply block: Int32Array [0] state (0 pending, 1 done), [1] result (IO_*), [2] value (bytes, or the
  *  JSON's length), then from IO_TEXT_AT the JSON answer of a stat or a list. */
 export const IO_REPLY_BYTES = 16 + 256 * 1024, IO_TEXT_AT = 16;
+
+/** The log of the last game, in the browser's storage (io-worker.ts writes it, main.ts reads it). */
+export const LOG_FILE = 'game.log';

@@ -56,6 +56,9 @@ namespace gpu
     // Queues an interrupt for the interrupt thread; with `wait`, returns once the callback ran.
     void RequestInterrupt(uint32_t source, uint32_t cpu, bool wait = false);
     uint64_t VblankCount();
+    // The command processor is blocked in a WAIT_REG_MEM (called while it polls), or no longer: D3D's swap
+    // waits like this for the vblank handler, and a frame that is late gets its vblank at once.
+    void WaitingForVblank(bool waiting);
     // Frame cap through the guest vblank rate (2 vblanks per game frame): 30 = original, 0 = no cap
     // (1000 Hz). Takes effect at the next vblank.
     void SetFrameLimit(uint32_t fps);

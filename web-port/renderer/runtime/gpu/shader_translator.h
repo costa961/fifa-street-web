@@ -61,6 +61,7 @@ namespace gpu
         bool hasMemExport = false;
         bool usesControlFlowMachine = false;
         uint32_t instructionCount = 0;
+        uint32_t constantCount = 0;       // float constants it can read: c0 to this one (256: indexed at run time)
     };
 
     uint64_t HashUcode(ShaderStage stage, const uint32_t* ucode, uint32_t dwordCount);

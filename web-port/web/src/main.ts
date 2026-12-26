@@ -9,7 +9,8 @@ import { cacheState, fmtBytes, loadTree } from './host/gamecache';
 import type { FromDownload, ToDownload } from './host/download-worker';
 import { exportSaves, importSaves } from './saves';
 import { C_INTS, C_POOL, C_TID, FD_MAX, FD_SZ, INITIAL_PAGES, MAX_PAGES, POOL, S_MAIN, type BootConfig, type ToPage } from './host/proto';
-import { IO_REPLY_BYTES } from './host/io-proto';
+import { IO_REPLY_BYTES, LOG_FILE } from './host/io-proto';
+import { CLOCK_BYTES } from './host/clock';
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const q = new URLSearchParams(location.search);
@@ -23,6 +24,20 @@ function log(s: string) {
   console.log(s);
   lines.push(s);
   if (lines.length > 20000) lines.splice(0, 5000);
+  unkept.push(s);
+}
+// The game's log is kept in the browser's storage as it grows (host/io-worker.ts): the start screen, where
+// "Save log" is, comes back only by reloading the page, which empties `lines`.
+const unkept: string[] = [];
+const lastLog: Promise<string> = (async () => {
+  const f = await (await (await navigator.storage.getDirectory()).getFileHandle(LOG_FILE)).getFile();
+  return `${new Date(f.lastModified).toLocaleString()}\n${await f.text()}`;
+})().catch(() => '');
+function keepLog(io: Worker) {
+  const send = () => { if (unkept.length) io.postMessage({ t: 'log', text: `${unkept.splice(0).join('\n')}\n` }); };
+  send();
+  setInterval(send, 2000);
+  window.addEventListener('pagehide', send);
 }
 const status = (s: string) => { statusEl.textContent = s; };
 function fail(s: string) {
@@ -37,7 +52,20 @@ function download(blob: Blob, name: string) {
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 10000);
 }
-$('saveLog').onclick = () => download(new Blob([lines.join('\n')], { type: 'text/plain' }), 'fifastreet-web.log');
+async function saveLog() {
+  const adapter = await navigator.gpu?.requestAdapter().catch(() => null), last = await lastLog;
+  const about = [`FIFA Street (web), ${new Date().toLocaleString()}`, navigator.userAgent,
+    `GPU: ${adapter ? [adapter.info.vendor, adapter.info.architecture, adapter.info.description].filter(Boolean).join(' ') : 'no WebGPU'}`,
+    `Screen ${screen.width}x${screen.height} at ${devicePixelRatio}, ${navigator.hardwareConcurrency} processors`,
+    `Resolution ${resolution.value}, antialiasing ${aa.value}, language ${language.value}`];
+  const parts = [about.join('\n')];
+  if (last) parts.push(`==== The game before this page was opened, until ${last}`);
+  parts.push(`==== This page\n${lines.join('\n') || '(the game has not been started)'}`);
+  download(new Blob([parts.join('\n\n')], { type: 'text/plain' }), 'fifastreet-web.log');
+}
+$('saveLog').onclick = () => void saveLog();
+// F8 while playing
+window.addEventListener('keydown', e => { if (e.code === 'F8' && !e.repeat) { e.preventDefault(); void saveLog(); } });
 
 // ---- settings, remembered in this browser ----
 const stored = (key: string) => { try { return localStorage.getItem(`fifastreet-${key}`); } catch { return null; } };
@@ -108,6 +136,14 @@ async function start(audio: AudioContext) {
     io.onmessage = () => resolve();
     io.postMessage({ t: 'init', memory });
   });
+  keepLog(io);
+
+  const clock = new SharedArrayBuffer(CLOCK_BYTES);
+  for (const measure of [false, true]) {
+    const clockWorker = new Worker(new URL('./host/clock-worker.js', import.meta.url), { type: 'module', name: measure ? 'clock measure' : 'clock' });
+    clockWorker.onmessage = (ev: MessageEvent<string>) => log(ev.data);
+    clockWorker.postMessage({ shared: clock, measure });
+  }
 
   let ready = 0, executor: Executor | null = null;
   const t0 = performance.now();
@@ -124,6 +160,7 @@ async function start(audio: AudioContext) {
             countFps(() => executor?.framesPresented ?? 0);
           } catch (e) { fail(String(e)); }
           break;
+        case 'flush': executor?.flush(); break;
         case 'input': attachInput(memory, m.block, log, friend); break;
         case 'audio': (window as unknown as { gameAudio: number }).gameAudio = m.ring; playSound(audio, sound, memory, m.ring).catch(e => log(`[audio] no sound: ${String(e)}`)); break;
         case 'trap': fail(`The game stopped (thread ${m.tid}): ${m.message}`); log(m.stack); executor?.stop(); break;
@@ -136,7 +173,7 @@ async function start(audio: AudioContext) {
       worker.onmessage = (ev: MessageEvent<ToPage>) => onMessage(ev.data);
       const channel = new MessageChannel();
       io.postMessage({ t: 'port', port: channel.port2 }, [channel.port2]);
-      worker.postMessage({ mod, memory, ctl: ctlBuf, fdt, slot, cfg, tree, ioPort: channel.port1, ioReply: new SharedArrayBuffer(IO_REPLY_BYTES) },
+      worker.postMessage({ mod, memory, ctl: ctlBuf, fdt, slot, cfg, tree, ioPort: channel.port1, ioReply: new SharedArrayBuffer(IO_REPLY_BYTES), clock },
         [channel.port1]);
     }
   });

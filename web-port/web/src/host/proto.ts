@@ -28,12 +28,15 @@ export interface WorkerInit {
   /** the I/O worker (io-worker.ts): this worker's port to it and its reply block */
   ioPort: MessagePort;
   ioReply: SharedArrayBuffer;
+  /** the short sleeps' exact clock (clock.ts) */
+  clock: SharedArrayBuffer;
 }
 
 export type ToPage =
   | { t: 'ready'; slot: number }
   | { t: 'log'; line: string; tid: number }
   | { t: 'gpu'; ctl: number }
+  | { t: 'flush' }
   | { t: 'input'; block: number }
   | { t: 'audio'; ring: number }
   | { t: 'trap'; tid: number; message: string; stack: string }

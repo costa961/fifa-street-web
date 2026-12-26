@@ -25,6 +25,8 @@
 // Hands the control block to the host. Returns nonzero when a page will attach an executor (the
 // browser), 0 when none will (the Node runner: records are dropped from the start).
 __attribute__((import_module("web"), import_name("gpu_register"))) extern "C" int32_t web_gpu_register(uint32_t ctl);
+// Asks the page to replay what is recorded now, not at its next animation frame.
+__attribute__((import_module("web"), import_name("gpu_flush"))) extern "C" void web_gpu_flush();
 
 // The page's 60 Hz ticks (WgCtl::vblanks), for the vblank thread; null until the renderer starts.
 uint32_t* g_pageVblanks;
@@ -36,7 +38,8 @@ namespace gpu::rhi
         WgCtl* g_ctl;  // the device's control block (CanvasSize)
 
         constexpr uint32_t COMMAND_RING_BYTES = 16u << 20;
-        constexpr uint64_t UPLOAD_RING_BYTES = 128ull << 20;
+        constexpr uint64_t UPLOAD_RING_BYTES = 128ull << 20;  // the most one binding may span
+        constexpr uint64_t KEPT_BYTES = 40ull << 20;           // its end: AllocateKept, outside the ring
 
         struct WgTexture final : Texture
         {
@@ -82,7 +85,7 @@ namespace gpu::rhi
                 m_ctl->canvasWidth = info.width;
                 m_ctl->canvasHeight = info.height;
                 g_ctl = m_ctl;
-                m_ring.Init(UPLOAD_RING_BYTES);
+                m_ring.Init(UPLOAD_RING_BYTES - KEPT_BYTES);
 
                 m_backBuffer.id = WG_TEXTURE_BACKBUFFER;
                 m_backBuffer.desc.width = info.width;
@@ -121,8 +124,18 @@ namespace gpu::rhi
 
             Upload AllocateUpload(uint64_t size, uint64_t alignment) override
             {
-                Retire();
+                // Once per batch: the page writes that cache line all the time, and there are thousands of uploads.
+                if (m_retiredAt != m_fence)
+                {
+                    m_retiredAt = m_fence;
+                    Retire();
+                }
                 uint64_t offset = m_ring.TryAllocate(size, alignment);
+                if (offset == UINT64_MAX)
+                {
+                    Retire();
+                    offset = m_ring.TryAllocate(size, alignment);
+                }
                 for (int attempt = 0; offset == UINT64_MAX && attempt < 2000; attempt++)
                 {
                     // Full: submit what is recorded and wait for the page to take it.
@@ -153,6 +166,19 @@ namespace gpu::rhi
                 else
                     m_ring.Release();
             }
+
+            uint32_t Batch() const override { return m_fence; }
+
+            Upload AllocateKept(uint64_t size) override
+            {
+                size = AlignUp64(size, 16);
+                if (m_kept + size > KEPT_BYTES)
+                    return {};
+                uint64_t offset = UPLOAD_RING_BYTES - KEPT_BYTES + m_kept;
+                m_kept += size;
+                return { m_upload + offset, offset };
+            }
+            void ResetKept() override { m_kept = m_keptSent = 0; }
 
             // ---- resources ----
             Texture* CreateTexture(const TextureDesc& desc) override
@@ -486,6 +512,52 @@ namespace gpu::rhi
 
             bool ReadBack(Texture*, std::vector<uint8_t>&, uint32_t&, uint32_t&) override { return false; }
 
+            Readback* BeginReadback(Texture* texture, uint32_t bytesPerTexel) override
+            {
+                if (!Attached())
+                    return nullptr;
+                const uint32_t width = texture->desc.width, height = texture->desc.height;
+                auto* readback = new WgPendingReadback;
+                readback->rowPitch = (width * bytesPerTexel + 255) & ~255u;
+                readback->data = static_cast<uint8_t*>(aligned_alloc(256, size_t(readback->rowPitch) * height));
+                if (!readback->data)
+                {
+                    delete readback;
+                    return nullptr;
+                }
+                WgReadback r{ Id(texture), width, height, uint32_t(reinterpret_cast<uintptr_t>(readback->data)), readback->rowPitch,
+                              uint32_t(reinterpret_cast<uintptr_t>(&readback->done)) };
+                Record(WG_READBACK, &r, sizeof(r));
+                m_readbackRecorded = true;
+                return reinterpret_cast<Readback*>(readback);
+            }
+
+            const uint8_t* FinishReadback(Readback* handle, uint32_t& rowPitch) override
+            {
+                auto* readback = reinterpret_cast<WgPendingReadback*>(handle);
+                if (m_readbackRecorded)
+                {
+                    m_readbackRecorded = false;
+                    Submit();
+                    web_gpu_flush();
+                }
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+                while (!__atomic_load_n(&readback->done, __ATOMIC_ACQUIRE) && Attached() && std::chrono::steady_clock::now() < deadline)
+                    __builtin_wasm_memory_atomic_wait32(&readback->done, 0, 100'000'000);
+                rowPitch = readback->rowPitch;
+                return __atomic_load_n(&readback->done, __ATOMIC_ACQUIRE) == 1 ? readback->data : nullptr;
+            }
+
+            void FreeReadback(Readback* handle) override
+            {
+                auto* readback = reinterpret_cast<WgPendingReadback*>(handle);
+                // Not answered: the page may still write there.
+                if (!__atomic_load_n(&readback->done, __ATOMIC_ACQUIRE))
+                    return;
+                free(readback->data);
+                delete readback;
+            }
+
             void WriteTimestamp(uint32_t) override {}
             void ResolveTimestamps(uint32_t, uint32_t) override {}
             bool ReadTimestamps(uint32_t, uint32_t, uint64_t*) override { return false; }
@@ -518,7 +590,8 @@ namespace gpu::rhi
             uint8_t* m_upload = nullptr;
             Ring m_ring;
             std::atomic<uint32_t> m_nextId{ WG_FIRST_ID };
-            uint32_t m_fence = 0;
+            uint32_t m_fence = 0, m_retiredAt = UINT32_MAX;
+            uint64_t m_kept = 0, m_keptSent = 0;  // bytes used, bytes the page has
             uint64_t m_frames = 0;
             std::string m_name = "WebGPU";
             WgTexture m_backBuffer, m_null;
@@ -534,6 +607,13 @@ namespace gpu::rhi
             uint64_t m_pipelineMisses = 0;
             // Time the command processor spent waiting for the page (ring room), between reports.
             std::atomic<uint64_t> m_ringWaitNs{ 0 }, m_uploadWaitNs{ 0 };
+            struct WgPendingReadback
+            {
+                int32_t done = 0;
+                uint32_t rowPitch = 0;
+                uint8_t* data = nullptr;
+            };
+            bool m_readbackRecorded = false;  // since the last submit for one
             struct LateFree
             {
                 uint32_t fence;
@@ -626,6 +706,13 @@ namespace gpu::rhi
                         r.sync[1][1] = m_wrapEnd;
                         r.syncCount = 2;
                     }
+                }
+                if (m_kept != m_keptSent)
+                {
+                    r.sync[r.syncCount][0] = uint32_t(UPLOAD_RING_BYTES - KEPT_BYTES + m_keptSent);
+                    r.sync[r.syncCount][1] = uint32_t(m_kept - m_keptSent);
+                    r.syncCount++;
+                    m_keptSent = m_kept;
                 }
                 m_dirty = false;
                 m_ring.OnSubmit(r.fence);

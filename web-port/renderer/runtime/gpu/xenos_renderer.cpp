@@ -305,6 +305,10 @@ namespace gpu::renderer
             uint32_t bytesPerPixel = 4;
             uint32_t guestFormat = 0;
             uint64_t lastWriteFrame = 0;
+            // Read back into guest memory (ReadBackResolve): its first `guestBytes` bytes there held
+            // `guestProbe` (SampleContent) then. Changed since: the game reused the memory.
+            uint32_t guestBytes = 0;
+            uint64_t guestProbe = 0, guestCheckedFrame = UINT64_MAX;
             // [0] at g_renderScale, [1] at g_sceneScale (only with an upscaler drawing the scene
             // smaller). Resolves write the surface of their source's scale; fetches and VdSwap read
             // the one written last (`current`), so the scene's resolves stay small for the scene's
@@ -329,6 +333,7 @@ namespace gpu::renderer
             uint64_t contentHash = 0;
             uint64_t probeHash = 0;        // SampleContent of the same content
             uint32_t unchanged = 0;        // full checks in a row that found the same content
+            bool everChanged = false;      // was uploaded more than once
             uint64_t checkedFrame = UINT64_MAX;
             bool uploaded = false;
             // Write watch (gpu/texture_watch.h): checks in a row with the same content, whether its
@@ -378,6 +383,8 @@ namespace gpu::renderer
         {
             uint64_t draws = 0;
             uint64_t indices = 0;          // guest indices read by BuildIndices
+            uint64_t vertexBytes = 0;      // guest vertices copied to the upload ring
+            uint64_t vertexReused = 0;     // bytes found there already (FindUploadedVertices)
             uint64_t textureLookups = 0;   // GetTextureSrv calls for guest textures
             uint64_t textureChecks = 0;    // guest textures hashed (once per frame each)
             uint64_t textureBytes = 0;     // bytes hashed for those checks
@@ -558,6 +565,21 @@ namespace gpu::renderer
             return total;
         }
 
+        // The float constants a translated shader can read: c0 to the highest it names, all 256 if it computes an index.
+        uint32_t ConstantCount(const std::string& code)
+        {
+            uint32_t count = 0;
+            for (size_t at = code.find("xe_c["); at != std::string::npos; at = code.find("xe_c[", at + 5))
+            {
+                char* end;
+                unsigned long index = strtoul(code.c_str() + at + 5, &end, 10);
+                if (*end != ']' || end == code.c_str() + at + 5 || index > 255)
+                    return 256;
+                count = std::max(count, uint32_t(index) + 1);
+            }
+            return count;
+        }
+
         ShaderEntry* PrepareShader(ShaderEntry* entry)
         {
             if (!entry || entry->failed)
@@ -609,6 +631,7 @@ namespace gpu::renderer
                 rhi::Stage stage = entry->info.stage == ShaderStage::Pixel ? rhi::Stage::Pixel : rhi::Stage::Vertex;
                 if (g_rhi)
                 {
+                    entry->info.constantCount = ConstantCount(entry->info.hlsl);
                     entry->shader = g_rhi->CreateShader(stage, entry->info.hlsl, name, rhi::Layout::Draw);
                     entry->failed = !entry->shader;
                 }
@@ -1104,7 +1127,111 @@ float4 main(float4 position : SV_Position) : SV_Target
         ResolveTarget* FindResolveTarget(uint32_t physicalBase)
         {
             auto it = g_resolveTargets.find(physicalBase & 0x1FFFFFFF);
-            return it == g_resolveTargets.end() ? nullptr : &it->second;
+            if (it == g_resolveTargets.end())
+                return nullptr;
+            ResolveTarget& target = it->second;
+            if (target.guestBytes && target.guestCheckedFrame != g_frame)
+            {
+                target.guestCheckedFrame = g_frame;
+                if (SampleContent(g_memory.Translate(gpu::GuestFromGpuAddress(it->first)), target.guestBytes, 0) != target.guestProbe)
+                {
+                    // Something else is there now (a photo loaded from the disc...): an ordinary texture.
+                    for (ResolveSurface& surface : target.surfaces)
+                    {
+                        DestroyTexture(surface.texture);
+                        DestroyTexture(surface.packed);
+                    }
+                    g_resolveTargets.erase(it);
+                    return nullptr;
+                }
+            }
+            return &target;
+        }
+
+        // ---- resolves the game's own code reads ----
+        // The game draws some images once and then reads them with the CPU (the portraits of players
+        // without a photo): the console's GPU leaves them in memory, so they are copied there. Not the
+        // targets drawn again every frame, which only the GPU reads: waiting for those would halve the
+        // frame rate.
+        struct PendingReadback
+        {
+            rhi::Device::Readback* handle;
+            uint32_t base;                      // the target's physical address
+            uint32_t pitch, rows, bytesPerPixel, endian;
+            uint32_t hostWidth, hostHeight;
+            float scaleX, scaleY;
+            int32_t left, top, right, bottom;   // what the resolve wrote, in guest texels
+        };
+        std::vector<PendingReadback> g_readbacks;
+        struct ReadbackHistory
+        {
+            uint64_t lastFrame = 0;
+            uint32_t streak = 0;   // frames in a row
+        };
+        std::unordered_map<uint32_t, ReadbackHistory> g_readbackHistory;
+
+        void ReadBackResolve(uint32_t base, ResolveTarget& target, const ResolveSurface& surface, uint32_t endian, int32_t left, int32_t top,
+                             int32_t right, int32_t bottom)
+        {
+            static const char* mode = getenv("FIFA_READBACK");  // 0: off; log: every one in the log
+            static const bool off = mode && !strcmp(mode, "0"), log = mode && !strcmp(mode, "log");
+            constexpr uint32_t LARGEST = 1024;
+            // Only square colour ones: the game's pictures, which it reads. The scene's effects are halves and
+            // quarters of the screen, and the names for the shirts, strips with all their mip levels, stay on
+            // the GPU: read back, they held up the loading of a match by seconds.
+            // A whole squad's pictures come one after the other through the same memory.
+            const uint32_t EVERY_FRAME = target.width >= 128 ? 60 : 6;
+            target.guestBytes = 0;
+            if (off || target.width > LARGEST || target.width != target.height || target.format != DXGI_FORMAT_R8G8B8A8_UNORM || target.bytesPerPixel != 4)
+                return;
+            ReadbackHistory& history = g_readbackHistory[base];
+            if (history.lastFrame != g_frame)
+                history.streak = history.lastFrame + 2 >= g_frame ? history.streak + 1 : 0;  // some take turns with a second one
+            history.lastFrame = g_frame;
+            if (log && history.streak < EVERY_FRAME)
+                Log("[gpu] readback taken frame %llu 0x%08X %ux%u (%d,%d)-(%d,%d) bpp %u endian %u streak %u scale %g",
+                    (unsigned long long)g_frame, base, target.width, target.height, left, top, right, bottom, target.bytesPerPixel, endian, history.streak, surface.scale);
+            if (history.streak >= EVERY_FRAME)
+                return;
+            if (rhi::Device::Readback* handle = g_rhi->BeginReadback(surface.texture, target.bytesPerPixel))
+                g_readbacks.push_back({ handle, base, target.width, target.height, target.bytesPerPixel, endian, surface.hostWidth, surface.hostHeight,
+                                        XScale(surface.scale), surface.scale, left, top, std::min(right, int32_t(target.width)), std::min(bottom, int32_t(target.height)) });
+        }
+
+        void StoreReadback(const PendingReadback& r, const uint8_t* rows, uint32_t rowPitch)
+        {
+            const uint32_t bpp = r.bytesPerPixel, bppLog2 = bpp == 4 ? 2 : bpp == 2 ? 1 : 0;
+            const uint32_t bytes = r.pitch * AlignUp64(r.rows, 32) * bpp;
+            if (r.base + bytes > PHYSICAL_SIZE)
+                return;
+            uint8_t* guest = g_memory.Translate(gpu::GuestFromGpuAddress(r.base));
+            const uint32_t swap = r.endian == 1 ? 1 : r.endian == 2 ? 3 : r.endian == 3 ? 2 : 0;  // xenos::Endian, as a byte address XOR
+            for (int32_t y = r.top; y < r.bottom; y++)
+            {
+                const uint32_t y0 = std::min(uint32_t(float(y) * r.scaleY), r.hostHeight - 1);
+                const uint32_t y1 = std::clamp(uint32_t(float(y + 1) * r.scaleY), y0 + 1, r.hostHeight);
+                for (int32_t x = r.left; x < r.right; x++)
+                {
+                    const uint32_t x0 = std::min(uint32_t(float(x) * r.scaleX), r.hostWidth - 1);
+                    const uint32_t x1 = std::clamp(uint32_t(float(x + 1) * r.scaleX), x0 + 1, r.hostWidth);
+                    const uint32_t count = (x1 - x0) * (y1 - y0);
+                    const uint32_t address = uint32_t(xenos::Tiled2D(x, y, r.pitch, bppLog2));
+                    for (uint32_t k = 0; k < bpp; k++)
+                    {
+                        uint32_t sum = 0;   // drawn larger than on the console: the average
+                        for (uint32_t hy = y0; hy < y1; hy++)
+                            for (uint32_t hx = x0; hx < x1; hx++)
+                                sum += rows[size_t(hy) * rowPitch + hx * bpp + k];
+                        guest[(address + k) ^ swap] = uint8_t((sum + count / 2) / count);
+                    }
+                }
+            }
+            auto it = g_resolveTargets.find(r.base);
+            if (it != g_resolveTargets.end())
+            {
+                it->second.guestBytes = bytes;
+                it->second.guestProbe = SampleContent(guest, bytes, 0);
+            }
         }
 
         ResolveTarget& CreateResolveTarget(uint32_t physicalBase, DXGI_FORMAT format, uint32_t bytesPerPixel, uint32_t width, uint32_t height, uint32_t guestFormat)
@@ -1492,14 +1619,14 @@ float4 main(float4 position : SV_Position) : SV_Target
                 uint64_t hash = entry.contentHash;
                 // Without a write watch (the web build), hashing everything a frame uses takes
                 // milliseconds. A texture that has not changed for a while is only sampled, and
-                // hashed whole every 8th frame, each at its turn.
+                // hashed whole every 8th frame, each at its turn; every 32nd if it never changed.
                 bool settled = false;
                 if (!clean && !watch::Enabled())
                 {
                     uint64_t probe = 0;
                     for (const TextureLayout& level : levelLayouts)
                         probe = SampleContent(g_memory.Translate(level.baseAddress), level.sizeBytes, probe);
-                    settled = entry.uploaded && probe == entry.probeHash && entry.unchanged >= 16 && ((g_frame + key) & 7) != 0;
+                    settled = entry.uploaded && probe == entry.probeHash && entry.unchanged >= 16 && ((g_frame + key) & (entry.everChanged ? 7 : 31)) != 0;
                     entry.probeHash = probe;
                 }
                 if (clean || settled)
@@ -1524,6 +1651,7 @@ float4 main(float4 position : SV_Position) : SV_Target
                 if (!entry.uploaded || hash != entry.contentHash)
                 {
                     entry.unchanged = 0;
+                    entry.everChanged = entry.uploaded;
                     entry.stableChecks = 0;
                     entry.watchDirtied = false;
                     bool dynamic = entry.uploaded && g_frame - entry.lastUploadFrame < 60;
@@ -2832,7 +2960,12 @@ float4 main(float4 position : SV_Position) : SV_Target
                     pass.textures[0] = { source->texture, isDepth ? rhi::View::Depth : rhi::View::Default };
                     pass.textureCount = 1;
                     if (visible)
+                    {
                         g_rhi->DrawPass(pass);
+                        if (!isDepth)
+                            if (auto entry = std::find_if(g_resolveTargets.begin(), g_resolveTargets.end(), [&](auto& e) { return &e.second == target; }); entry != g_resolveTargets.end())
+                                ReadBackResolve(entry->first, *target, *surface, destInfo & 3, std::max(0, x0 + dx), std::max(0, y0 + dy), x1 + dx, y1 + dy);
+                    }
                     target->lastWriteFrame = g_frame;
                 }
                 if (!isDepth && ProbingSwap(g_stats.swaps + 1))
@@ -3265,6 +3398,123 @@ float4 main(float4 position : SV_Position) : SV_Target
             g_profileLast = uint64_t(now);
         }
 
+        // Vertices and indices the game does not change (the pitch, the crowd, the players' meshes), copied once to
+        // memory that stays (Device::AllocateKept). A match copied 12 MB of them per frame, nearly always the same.
+        // Something is kept once it was the same for some frames; then a sample of it is compared once per
+        // frame, and all of it every 32nd.
+        struct KeptData
+        {
+            uint64_t key = 0, probe = 0, hash = 0;
+            uint64_t checkedFrame = 0;
+            uint32_t same = 0, changes = 0;
+            uint32_t epoch = 0;  // kept: g_keptEpoch
+            rhi::Device::Upload upload;
+            // indices: what BuildIndices made of them
+            uint32_t minIndex = 0, maxIndex = 0, count = 0;
+            bool hasCut = false;
+            rhi::Topology topology{};
+        };
+        constexpr uint32_t KEPT_FRAMES = 8;
+        KeptData g_keptData[16384];
+        uint32_t g_keptEpoch = 1;
+        uint64_t g_keptResetFrame = 0;
+        bool g_keptFull = false;
+
+        bool IsKept(const KeptData* data) { return data && data->epoch == g_keptEpoch; }
+        bool ShouldKeep(const KeptData* data) { return data && data->epoch != g_keptEpoch && data->same >= KEPT_FRAMES && data->changes < 4 && !g_keptFull; }
+
+        // The record of this data, checked against the game's memory in this frame. Null: its place is taken.
+        KeptData* FindKept(uint64_t key, const void* source, size_t bytes)
+        {
+            KeptData& data = g_keptData[key >> 50];
+            if (data.key != key)
+            {
+                if (IsKept(&data) && g_frame - data.checkedFrame < 120)
+                    return nullptr;
+                data = {};
+                data.key = key;
+                data.probe = SampleContent(source, bytes, key);
+                data.checkedFrame = g_frame;
+                return &data;
+            }
+            if (data.checkedFrame == g_frame)
+                return &data;
+            data.checkedFrame = g_frame;
+            uint64_t probe = SampleContent(source, bytes, key);
+            bool same = probe == data.probe;
+            if (same && IsKept(&data) && ((g_frame + (key >> 40)) & 31) == 0)
+                same = HashContent(source, bytes) == data.hash;
+            data.probe = probe;
+            if (same)
+                data.same++;
+            else
+            {
+                data.same = 0;
+                data.changes += IsKept(&data);
+                data.epoch = 0;
+            }
+            return &data;
+        }
+
+        // Memory to keep it in (cpu = null: none left); the caller copies it at once.
+        rhi::Device::Upload Keep(KeptData& data, const void* source, size_t bytes, size_t uploadBytes)
+        {
+            data.upload = g_rhi->AllocateKept(uploadBytes);
+            if (!data.upload.cpu)
+            {
+                g_keptFull = true;
+                return {};
+            }
+            data.hash = HashContent(source, bytes);
+            data.epoch = g_keptEpoch;
+            return data.upload;
+        }
+
+        // Between two frames: full of what earlier matches and menus left, it starts again.
+        void RenewKept()
+        {
+            if (!g_keptFull || g_frame - g_keptResetFrame < 1200)
+                return;
+            WaitIdle();
+            g_rhi->ResetKept();
+            g_keptEpoch++;
+            g_keptResetFrame = g_frame;
+            g_keptFull = false;
+        }
+
+        // Vertices copied to the upload ring for an earlier draw of the same batch: a mesh is drawn again for
+        // the shadows, the depth and the scene, and the copies were the largest cost of a match's frame.
+        struct UploadedVertices
+        {
+            uint32_t guestAddress = 0, endian = 0;
+            uint32_t startDwords = 0, endDwords = 0;
+            uint32_t batch = UINT32_MAX;
+            rhi::Device::Upload upload;
+        };
+        constexpr uint32_t REUSED_VERTICES_MIN_DWORDS = 256;  // below, a copy costs no more than the checks
+        UploadedVertices g_uploadedVertices[1024];
+
+        UploadedVertices& UploadedVerticesSlot(uint32_t guestAddress, uint32_t startDwords)
+        {
+            return g_uploadedVertices[((guestAddress + startDwords * 4) * 0x9E3779B1u) >> 22];
+        }
+
+        // Null if these dwords are not in the ring, or the game wrote others there since.
+        const UploadedVertices* FindUploadedVertices(uint32_t guestAddress, uint32_t endian, uint32_t start, uint32_t dwords, const uint32_t* source)
+        {
+            const UploadedVertices& entry = UploadedVerticesSlot(guestAddress, start);
+            if (entry.batch != g_rhi->Batch() || entry.guestAddress != guestAddress || entry.endian != endian || entry.startDwords != start || entry.endDwords < start + dwords)
+                return nullptr;
+            const uint32_t* uploaded = reinterpret_cast<const uint32_t*>(entry.upload.cpu);
+            uint32_t step = std::max(dwords / 24, 1u) | 1;  // odd: not always the same element of a vertex
+            for (uint32_t i = 0; i < dwords; i += step)
+            {
+                if (uploaded[i] != xenos::GpuSwap(source[i], endian))
+                    return nullptr;
+            }
+            return uploaded[dwords - 1] == xenos::GpuSwap(source[dwords - 1], endian) ? &entry : nullptr;
+        }
+
         void DrawImpl(const DrawPacket& packet)
         {
             // The draw's uploads (indices, vertices, constants) come before the draw is recorded:
@@ -3361,7 +3611,28 @@ float4 main(float4 position : SV_Position) : SV_Target
             indexData.indices.clear();  // keeps its capacity (BuildIndices sets the rest)
             rhi::Topology topology;
             bool rectList;
-            if (!BuildIndices(packet, primitive, sourceSelect, index32, count, indexData, topology, rectList))
+            // Meshes' indices that are kept (KeptData). The 2D's are few, and read below.
+            KeptData* keptIndices = nullptr;
+            const void* indexSource = nullptr;
+            size_t indexSourceBytes = size_t(count) * (index32 ? 4 : 2);
+            if (sourceSelect == uint32_t(xenos::SourceSelect::DMA) && count >= 256 && (packet.indexSize & 0xFFFFFF) >= count && vs->info.hash != HUD_VS &&
+                (primitive == uint32_t(xenos::PrimitiveType::TriangleList) || primitive == uint32_t(xenos::PrimitiveType::TriangleStrip)))
+            {
+                const uint32_t keyData[10] = { packet.indexBase, packet.indexSize, primitive, index32, count, Reg(xenos::REG_VGT_MULTI_PRIM_IB_RESET_INDX),
+                                               (Reg(xenos::REG_PA_SU_SC_MODE_CNTL) >> 21) & 1, Reg(xenos::REG_VGT_INDX_OFFSET),
+                                               Reg(xenos::REG_VGT_MIN_VTX_INDX), Reg(xenos::REG_VGT_MAX_VTX_INDX) };
+                indexSource = g_memory.Translate(gpu::GuestFromGpuAddress(packet.indexBase & ~(index32 ? 3u : 1u)));
+                keptIndices = FindKept(HashBytes(keyData, sizeof(keyData)), indexSource, indexSourceBytes);
+            }
+            if (IsKept(keptIndices))
+            {
+                indexData.minIndex = keptIndices->minIndex;
+                indexData.maxIndex = keptIndices->maxIndex;
+                indexData.hasCut = keptIndices->hasCut;
+                topology = keptIndices->topology;
+                rectList = false;
+            }
+            else if (!BuildIndices(packet, primitive, sourceSelect, index32, count, indexData, topology, rectList))
             {
                 Skip(SKIP_PRIMITIVE);
                 return;
@@ -3473,10 +3744,30 @@ float4 main(float4 position : SV_Position) : SV_Target
             ProfileMark(0);
             // Upload: indices.
             uint64_t indexBytes = indexData.indices.size() * 4;
-            rhi::Device::Upload indexUpload = AllocateUpload(indexBytes, 16);
-            if (!indexUpload.cpu)
-                return;
-            memcpy(indexUpload.cpu, indexData.indices.data(), indexBytes);
+            uint32_t indexCount = uint32_t(indexData.indices.size());
+            rhi::Device::Upload indexUpload;
+            if (IsKept(keptIndices))
+            {
+                indexUpload = keptIndices->upload;
+                indexCount = keptIndices->count;
+            }
+            else
+            {
+                if (ShouldKeep(keptIndices))
+                {
+                    indexUpload = Keep(*keptIndices, indexSource, indexSourceBytes, indexBytes);
+                    keptIndices->minIndex = indexData.minIndex;
+                    keptIndices->maxIndex = indexData.maxIndex;
+                    keptIndices->hasCut = indexData.hasCut;
+                    keptIndices->topology = topology;
+                    keptIndices->count = indexCount;
+                }
+                if (!indexUpload.cpu)
+                    indexUpload = AllocateUpload(indexBytes, 16);
+                if (!indexUpload.cpu)
+                    return;
+                memcpy(indexUpload.cpu, indexData.indices.data(), indexBytes);
+            }
 
             ProfileMark(7);
             // Upload: vertex data of each vertex fetch constant the vertex shader uses.
@@ -3494,7 +3785,6 @@ float4 main(float4 position : SV_Position) : SV_Target
             };
             Range ranges[96];
             uint32_t rangeCount = 0;
-            uint64_t vertexBytes = 0;
             for (const VertexFetchBinding& binding : vs->info.vertexFetches)
             {
                 uint32_t fc = binding.fetchConstant;
@@ -3521,22 +3811,48 @@ float4 main(float4 position : SV_Position) : SV_Target
                 Range& range = ranges[rangeCount++];
                 uint32_t total = uint32_t(std::max(end, std::min<int64_t>(made, start + MAX_VERTEX_RANGE_BYTES / 4)) - start);
                 range = { fc, guestAddress, uint32_t(start), total, fetch.Endianness(), nullptr, uint32_t(end - start), &binding };
-                vertexBytes += AlignUp64(range.dwords * 4, 16);
             }
-            uint64_t vertexOffset = 0;
-            if (vertexBytes)
             {
-                rhi::Device::Upload vertexUpload = AllocateUpload(vertexBytes, 256);
-                if (!vertexUpload.cpu)
-                    return;
-                vertexOffset = vertexUpload.offset;
-                uint64_t cursor = 0;
                 for (uint32_t r = 0; r < rangeCount; r++)
                 {
                     Range& range = ranges[r];
+                    if (!range.dwords)
+                        continue;
                     const uint32_t* source = reinterpret_cast<const uint32_t*>(g_memory.Translate(range.guestAddress)) + range.startDwords;
-                    uint32_t* destination = reinterpret_cast<uint32_t*>(vertexUpload.cpu + cursor);
-                    range.uploaded = vertexUpload.cpu + cursor;
+                    const bool reusable = range.dwords == range.copyDwords && range.dwords >= REUSED_VERTICES_MIN_DWORDS;
+                    KeptData* kept = nullptr;
+                    if (reusable)
+                    {
+                        const uint32_t keyData[4] = { range.guestAddress, range.endian & 3, range.startDwords, range.dwords };
+                        kept = FindKept(HashBytes(keyData, sizeof(keyData)), source, size_t(range.dwords) * 4);
+                        if (IsKept(kept))
+                        {
+                            g_work.vertexReused += range.dwords * 4;
+                            range.uploaded = kept->upload.cpu;
+                            system.vbBases[range.fetchConstant] = int32_t(kept->upload.offset) - int32_t(range.startDwords * 4);
+                            continue;
+                        }
+                    }
+                    if (reusable && !ShouldKeep(kept))
+                    {
+                        if (const UploadedVertices* found = FindUploadedVertices(range.guestAddress, range.endian & 3, range.startDwords, range.dwords, source))
+                        {
+                            g_work.vertexReused += range.dwords * 4;
+                            range.uploaded = found->upload.cpu;
+                            system.vbBases[range.fetchConstant] = int32_t(found->upload.offset) - int32_t(range.startDwords * 4);
+                            continue;
+                        }
+                    }
+                    rhi::Device::Upload vertexUpload;
+                    if (ShouldKeep(kept))
+                        vertexUpload = Keep(*kept, source, size_t(range.dwords) * 4, size_t(range.dwords) * 4);
+                    if (!vertexUpload.cpu)
+                        vertexUpload = AllocateUpload(AlignUp64(range.dwords * 4, 16), 16);
+                    if (!vertexUpload.cpu)
+                        return;
+                    g_work.vertexBytes += range.dwords * 4;
+                    uint32_t* destination = reinterpret_cast<uint32_t*>(vertexUpload.cpu);
+                    range.uploaded = vertexUpload.cpu;
                     // One loop per swap mode, so each vectorizes (GpuSwap switches per dword).
                     switch (range.endian & 3)
                     {
@@ -3551,8 +3867,9 @@ float4 main(float4 position : SV_Position) : SV_Target
                         FillRectCorners(destination, range.startDwords, range.copyDwords, range.dwords, *range.binding, rectCorners, rectCornerBase);
                     }
                     // Byte offset in the upload ring (one SRV over all of it, VERTEX_DATA_DESCRIPTOR).
-                    system.vbBases[range.fetchConstant] = int32_t(vertexOffset + cursor) - int32_t(range.startDwords * 4);
-                    cursor += AlignUp64(range.dwords * 4, 16);
+                    system.vbBases[range.fetchConstant] = int32_t(vertexUpload.offset) - int32_t(range.startDwords * 4);
+                    if (reusable && !IsKept(kept))
+                        UploadedVerticesSlot(range.guestAddress, range.startDwords) = { range.guestAddress, range.endian & 3, range.startDwords, range.startDwords + range.dwords, g_rhi->Batch(), vertexUpload };
                 }
             }
 
@@ -3772,8 +4089,27 @@ float4 main(float4 position : SV_Position) : SV_Target
             ProfileMark(3);
             // Constant buffers.
             rhi::Device::Upload systemUpload = AllocateUpload(AlignUp64(sizeof(SystemConstants), 256), 256);
-            rhi::Device::Upload vsConstUpload = AllocateUpload(4096, 256);
-            rhi::Device::Upload psConstUpload = AllocateUpload(4096, 256);
+            // Those of the last draw again if none was written since (g_constantWrites covers c0-c255 and c256-c511).
+            struct UploadedConstants
+            {
+                uint32_t batch = UINT32_MAX, writes = 0, count = 0;
+                rhi::Device::Upload upload;
+            };
+            static UploadedConstants s_uploadedConstants[2];
+            rhi::Device::Upload constUploads[2];
+            bool constReused[2] = {};
+            uint32_t constCounts[2] = { hudFolded || trace ? 256u : vs->info.constantCount, trace ? 256u : ps ? ps->info.constantCount : 0u };
+            for (int stage = 0; stage < 2; stage++)
+            {
+                UploadedConstants& last = s_uploadedConstants[stage];
+                bool whole = (Reg(stage == 0 ? xenos::REG_SQ_VS_CONST : xenos::REG_SQ_PS_CONST) & 0x1FF) == uint32_t(stage) * 256;
+                bool shared = whole && !(stage == 0 && hudFolded);  // folded: values of this draw's own
+                constReused[stage] = shared && last.batch == g_rhi->Batch() && last.writes == g_constantWrites[stage] && last.count >= constCounts[stage];
+                constUploads[stage] = constReused[stage] ? last.upload : AllocateUpload(std::max(constCounts[stage], 1u) * 16, 256);
+                if (shared && !constReused[stage])
+                    last = { g_rhi->Batch(), g_constantWrites[stage], constCounts[stage], constUploads[stage] };
+            }
+            const rhi::Device::Upload &vsConstUpload = constUploads[0], &psConstUpload = constUploads[1];
             if (!systemUpload.cpu || !vsConstUpload.cpu || !psConstUpload.cpu)
                 return;
             memcpy(systemUpload.cpu, &system, sizeof(system));
@@ -3785,10 +4121,14 @@ float4 main(float4 position : SV_Position) : SV_Target
                 const uint32_t* source = reinterpret_cast<const uint32_t*>(
                     g_memory.Translate(GPU_MMIO_BEGIN + (xenos::REG_SHADER_CONSTANT_000_X + base * 4) * 4));
                 uint32_t available = base * 4 < 2048 ? std::min(1024u, 2048u - base * 4) : 0u;
-                for (uint32_t i = 0; i < available; i++)
-                    destination[i] = __builtin_bswap32(source[i]);
-                for (uint32_t i = available; i < 1024; i++)
-                    destination[i] = 0;
+                if (!constReused[stage])
+                {
+                    uint32_t wanted = constCounts[stage] * 4, present = std::min(available, wanted);
+                    for (uint32_t i = 0; i < present; i++)
+                        destination[i] = __builtin_bswap32(source[i]);
+                    for (uint32_t i = present; i < wanted; i++)
+                        destination[i] = 0;
+                }
                 if (stage == 0 && sceneDraw && ScenePassActive() && available >= 1024)
                     NoteSceneCamera(vs->info.hash, source, system.ndcScale[2], system.ndcOffset[2]);
                 if (stage == 0 && hudFolded)
@@ -3992,7 +4332,7 @@ float4 main(float4 position : SV_Position) : SV_Target
             call.scissor = scissor;
             call.topology = topology;
             call.firstIndex = uint32_t(indexUpload.offset / 4);
-            call.indexCount = uint32_t(indexData.indices.size());
+            call.indexCount = indexCount;
             static const bool s_profileDraws = getenv("CRASH_GPU_PROFILE_DRAWS") != nullptr;
             if (s_profileDraws)
                 ProfileLabel("%s draws EDRAM %d/%d vs %016llx ps %016llx", sceneDraw ? "scene" : "2D",
@@ -4463,12 +4803,35 @@ float4 main(float4 position : SV_Position) : SV_Target
             DrawImpl(packet);
     }
 
+    uint32_t g_constantWrites[2];
+    void FinishReadbacks()
+    {
+        if (g_readbacks.empty())
+            return;
+        const uint64_t start = plat::PerfCounter();
+        for (const PendingReadback& r : g_readbacks)
+        {
+            uint32_t rowPitch = 0;
+            if (const uint8_t* rows = g_rhi->FinishReadback(r.handle, rowPitch))
+                StoreReadback(r, rows, rowPitch);
+            else
+                Log("[gpu] readback of 0x%08X failed", r.base);
+            g_rhi->FreeReadback(r.handle);
+        }
+        static const char* mode = getenv("FIFA_READBACK");  // (ReadBackResolve)
+        if (mode && !strcmp(mode, "log"))
+            Log("[gpu] %zu readbacks finished in %.1f ms", g_readbacks.size(), double(plat::PerfCounter() - start) * 1000.0 / double(plat::PerfFrequency()));
+        g_readbacks.clear();
+    }
+
     void Swap(uint32_t frontBuffer, uint32_t width, uint32_t height, const uint32_t* fetchConstant)
     {
+        FinishReadbacks();
         if (!g_active)
             return;
         g_stats.swaps++;
-        g_profileFrame = g_stats.swaps % 4 == 0;
+        static const bool profiling = getenv("FIFA_GPU_STATS") != nullptr;  // the clock is slow in a browser
+        g_profileFrame = profiling && g_stats.swaps % 4 == 0;
         ProfileLabel("swap");
         overlay::BeginFrame(g_stats.swaps);
         settings::Values options = settings::Get();
@@ -4842,8 +5205,8 @@ float4 main(float4 position : SV_Position) : SV_Target
                     Log("[gpu] CP thread ms/frame: %s", profile.c_str());
                     static uint64_t s_faults;
                     uint64_t faults = watch::Faults();
-                    Log("[gpu] CP work/frame: %.0f draws, %.0f indices, %.0f texture lookups, %.0f textures hashed (%.2f MB), %.0f unchanged by write watch, %.1f protected, %.1f write faults, %.1f texture uploads, %.2f MB of PM4, %.1f of %.1f 2D draws without HUD_GS",
-                        g_work.draws / 300.0, g_work.indices / 300.0, g_work.textureLookups / 300.0, g_work.textureChecks / 300.0,
+                    Log("[gpu] CP work/frame: %.0f draws, %.0f indices, %.2f MB of vertices copied and %.2f reused, %.0f texture lookups, %.0f textures hashed (%.2f MB), %.0f unchanged by write watch, %.1f protected, %.1f write faults, %.1f texture uploads, %.2f MB of PM4, %.1f of %.1f 2D draws without HUD_GS",
+                        g_work.draws / 300.0, g_work.indices / 300.0, g_work.vertexBytes / 300.0 / 1048576.0, g_work.vertexReused / 300.0 / 1048576.0, g_work.textureLookups / 300.0, g_work.textureChecks / 300.0,
                         g_work.textureBytes / 300.0 / 1048576.0, g_work.textureWatched / 300.0, g_work.textureProtects / 300.0,
                         double(faults - s_faults) / 300.0, g_work.textureUploads / 300.0, double(gpu::TakeCommandDwords()) * 4.0 / 300.0 / 1048576.0,
                         g_work.hudFolded / 300.0, g_work.hudDraws / 300.0);
@@ -4855,6 +5218,7 @@ float4 main(float4 position : SV_Position) : SV_Target
             }
             s_last = now;
         }
+        RenewKept();
         g_frame++;
         if (g_reconfigureRequested.exchange(false))
             Reconfigure();

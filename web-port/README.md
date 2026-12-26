@@ -29,11 +29,13 @@ The page answers only on this computer, since it serves your game's files. Saves
 
 The module and everything derived from your disc is in the `fifastreet-work` volume.
 
-Keyboard: WASD left stick, Enter or Space = A, K = B, J = X, I = Y, Esc = Start, F full screen.
+Keyboard: WASD left stick, Enter or Space = A, K = B, J = X, I = Y, Esc = Start, F full screen, F8 saves the log.
+**Save log** on the start screen gives the log of the last game, also after a reload.
 
-On a laptop's integrated Radeon 860M: 60 fps in menus, 40 to 48 in a match at 720p, 21 to 25 at 1080p.
+On a laptop's integrated Radeon 860M: 60 fps in menus, 45 to 52 in a match at 720p, on battery too
+(1080p was 21 to 25 before the last round of optimisations, and was not measured again).
 
-Known problems: short gaps in the sound during a match when the machine is busy; now and then the whole
+Known problems: a few stops of 0.2 to 0.8 s while a match loads, and rarely one during play; now and then the whole
 crowd is black for a match; the game's own online modes are not connected (EA's servers are gone).
 
 ## On a private server, and with a friend
@@ -57,6 +59,10 @@ Page parameters, for the browser's console:
   write while the game runs; an empty string puts them back.
 - `?probe=HASH:EXPRESSION`: the same from the start (URL-encoded, repeatable).
 - `?env=CRASH_GPU_TRACE_SWAP=4650`: logs every draw of that frame. `?arg=--log=info`: the kernel's log.
+- `?env=FIFA_GPU_STATS=1`: where the graphics thread's time goes. `?env=FIFA_AUDIO_STATS=1`: how the game answers
+  the sound's requests, each second.
+- `?env=FIFA_READBACK=0`: images drawn by the GPU are not copied back to the game's memory (the portraits of players
+  without a photo then stay empty); `=log` lists the copies. `?env=FIFA_FIXED_VBLANK=1`: late frames wait for the next 60 Hz tick.
 
 ## How it fits together
 

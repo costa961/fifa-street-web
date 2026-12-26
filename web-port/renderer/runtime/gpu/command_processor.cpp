@@ -128,6 +128,7 @@ namespace
     // the swapped value in the GPU's (little-endian) byte order.
     void WriteGpuMemory(uint32_t address, uint32_t value)
     {
+        gpu::renderer::FinishReadbacks();
         uint32_t guest = gpu::GuestFromGpuAddress(address & ~3u);
         *reinterpret_cast<volatile uint32_t*>(g_memory.Translate(guest)) = GpuSwap(value, address & 3);
     }
@@ -169,6 +170,9 @@ namespace
 
     void WriteRegister(uint32_t index, uint32_t value)
     {
+        if (index >= gpu::REG_SCRATCH_REG0 && index < gpu::REG_SCRATCH_REG0 + 8)
+            gpu::renderer::FinishReadbacks();  // mirrored to memory
+        gpu::renderer::NoteRegisterWrites(index, 1);
         gpu::WriteRegister(index, value);
     }
 
@@ -186,6 +190,7 @@ namespace
                      (index + count <= gpu::REG_SCRATCH_REG0 || index >= gpu::REG_SCRATCH_REG0 + 8);
         if (linear && plain)
         {
+            gpu::renderer::NoteRegisterWrites(index, count);
             memcpy(g_memory.Translate(GPU_MMIO_BEGIN + index * 4), g_memory.Translate(reader.base + start * 4), size_t(count) * 4);
             reader.position += count;
             return;
@@ -196,6 +201,7 @@ namespace
 
     void WritebackReadPointer(uint32_t readPointer)
     {
+        gpu::renderer::FinishReadbacks();
         gpu::WriteRegister(gpu::REG_CP_RB_RPTR, readPointer);
         if (uint32_t address = g_writebackAddress)
             StoreBE32(address, readPointer);
@@ -285,6 +291,8 @@ namespace
 
             if (Compare(waitInfo, value & mask, reference))
             {
+                if (looped)
+                    gpu::WaitingForVblank(false);
                 NoteWait(waitInfo, pollAddress, looped ? std::chrono::steady_clock::now() - start : std::chrono::steady_clock::duration{});
                 return;
             }
@@ -309,6 +317,8 @@ namespace
                 LogRecentPackets();
             }
 
+            if (waitInfo & 0x10)
+                gpu::WaitingForVblank(true);
             if (interval)
                 std::this_thread::sleep_for(std::chrono::microseconds(100));
             else
@@ -336,6 +346,7 @@ namespace
         {
         case PM4_INTERRUPT:
         {
+            gpu::renderer::FinishReadbacks();
             // Delivered synchronously, as in Xenia: D3D's callback sequence (sub_8226CA20) is
             // SCRATCH_REG0 = mask (written back to memory), WAIT mem == mask, INTERRUPT, and the
             // callback then clears its bit in that word. If the stream ran on before the callback,
@@ -429,6 +440,7 @@ namespace
         }
         case PM4_EVENT_WRITE_EXT:
         {
+            gpu::renderer::FinishReadbacks();
             uint32_t initiator = reader.Read();
             uint32_t address = reader.Read();
             WriteRegister(gpu::REG_VGT_EVENT_INITIATOR, initiator & 0x3F);

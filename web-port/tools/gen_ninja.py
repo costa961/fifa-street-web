@@ -83,7 +83,7 @@ for d, tag, extra in (('default', 'main', []), ('fifadllzf_xex', 'fifa', ['stubs
     # Tables that every module defines under the same name (for functions: fix_generated.py).
     ren = '' if tag == 'main' else ' '.join(f'-D{n}={n}_{tag}' for n in
         ('PPCImageConfig', 'PPCFuncMappings', 'ReXModule_Register', 'ReXModule_GetImageInfo'))
-    for f in files: game.append(obj(f, tag, f'{common} -fwrapv-pointer {a.game_opt} {ren} -I{GEN / d} -I{GEN / d}/.. {inc}'))
+    for f in files: game.append(obj(f, tag, f'{common} -fwrapv-pointer -include {WEB}/runtime/fast_fma.h {a.game_opt} {ren} -I{GEN / d} -I{GEN / d}/.. {inc}'))
     for f in extra:
         if files: game.append(obj(OUT / 'src' / f, tag, f'{common} {a.opt} {ren} -I{GEN / d} {inc}'))
 out.append(f'build game: phony {" ".join(game)}\n')

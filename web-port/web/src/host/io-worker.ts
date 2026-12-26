@@ -9,7 +9,7 @@
 //   Int32Array [0] state (0 pending, 1 done), [1] result (IO_*), [2] value (bytes, or the JSON's length)
 //   and, from byte 16, a JSON answer (stat, list) of at most IO_TEXT bytes.
 
-import { IO_EACCES, IO_EEXIST, IO_EIO, IO_ENOENT, IO_ENOTEMPTY, IO_OK, IO_TEXT_AT, type IoRequest } from './io-proto';
+import { IO_EACCES, IO_EEXIST, IO_EIO, IO_ENOENT, IO_ENOTEMPTY, IO_OK, IO_TEXT_AT, LOG_FILE, type IoRequest } from './io-proto';
 
 let memory: WebAssembly.Memory | null = null;
 let root: FileSystemDirectoryHandle | null = null;
@@ -59,8 +59,36 @@ async function open(p: string, create: boolean): Promise<FileSystemSyncAccessHan
   return h;
 }
 
+/** A file's writes to the disk itself: once, shortly after the last of a burst. The game writes a save in
+ *  many small pieces, and waiting for the disk after each made it stop. (Without it the writes are
+ *  already in the system's hands: only a power cut in that moment could lose them.) */
+const unflushed = new Set<FileSystemSyncAccessHandle>();
+let flushTimer = 0;
+function flushSoon(h: FileSystemSyncAccessHandle) {
+  unflushed.add(h);
+  clearTimeout(flushTimer);
+  flushTimer = self.setTimeout(() => { for (const f of unflushed) f.flush(); unflushed.clear(); }, 200);
+}
+
+/** The game's log, for "Save log" at the next start too (main.ts): OPFS's game.log. */
+let logFile: FileSystemSyncAccessHandle | null = null;
+let logSize = 0;
+const LOG_MAX = 8 << 20;
+async function openLog() {
+  try {
+    logFile = await (await (await navigator.storage.getDirectory()).getFileHandle(LOG_FILE, { create: true })).createSyncAccessHandle();
+    logFile.truncate(0);
+  } catch { /* the game open in another tab has it */ }
+}
+function writeLog(text: string) {
+  if (!logFile) return;
+  const bytes = new TextEncoder().encode(text);
+  if (logSize + bytes.length > LOG_MAX) return;
+  logSize += logFile.write(bytes, { at: logSize });
+}
+
 function closeUnder(key: string) {
-  for (const [k, h] of handles) if (k === key || k.startsWith(`${key}/`)) { h.close(); handles.delete(k); }
+  for (const [k, h] of handles) if (k === key || k.startsWith(`${key}/`)) { unflushed.delete(h); h.close(); handles.delete(k); }
 }
 
 async function run(r: IoRequest): Promise<{ result: number; value?: number; text?: string }> {
@@ -95,7 +123,7 @@ async function run(r: IoRequest): Promise<{ result: number; value?: number; text
     case 'write': {
       const h = await open(r.path, true);
       const n = h.write(mem().slice(r.addr!, r.addr! + r.len!), { at: r.pos! });
-      h.flush();
+      flushSoon(h);
       return { result: IO_OK, value: n };
     }
     case 'truncate': {
@@ -159,10 +187,12 @@ function serve(port: MessagePort) {
   };
 }
 
-self.onmessage = async (ev: MessageEvent<{ t: 'init'; memory: WebAssembly.Memory } | { t: 'port'; port: MessagePort }>) => {
+self.onmessage = async (ev: MessageEvent<{ t: 'init'; memory: WebAssembly.Memory } | { t: 'log'; text: string } | { t: 'port'; port: MessagePort }>) => {
   const m = ev.data;
   if (m.t === 'port') { serve(m.port); return; }
+  if (m.t === 'log') { writeLog(m.text); return; }
   memory = m.memory;
   root = await (await navigator.storage.getDirectory()).getDirectoryHandle('userdata', { create: true });
+  await openLog();
   self.postMessage({ t: 'ready' });
 };

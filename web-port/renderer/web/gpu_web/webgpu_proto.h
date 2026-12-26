@@ -73,6 +73,7 @@ enum WgOp
     WG_SUBMIT = 13,                   // WgSubmit
     WG_PRESENT = 14,                  // WgSubmit
     WG_RESIZE = 15,                   // WgResize: the back buffer's new size
+    WG_READBACK = 16,                 // WgReadback: a texture as it is here, into wasm memory
 };
 
 typedef struct { uint32_t id; } WgId;
@@ -192,8 +193,15 @@ typedef struct
 {
     uint32_t fence;
     uint32_t vsync;                   // WG_PRESENT
-    uint32_t syncCount;               // upload ranges written since the last submit (0-2)
-    uint32_t sync[2][2];              // offset, bytes
+    uint32_t syncCount;               // upload ranges written since the last submit (0-3)
+    uint32_t sync[3][2];              // offset, bytes
 } WgSubmit;
 
 typedef struct { uint32_t width, height; } WgResize;
+
+typedef struct
+{
+    uint32_t texture, width, height;
+    uint32_t data, rowPitch;          // wasm address of the rows (rowPitch a multiple of 256)
+    uint32_t done;                    // wasm address of a word: the page makes it 1 (2: failed) and notifies
+} WgReadback;

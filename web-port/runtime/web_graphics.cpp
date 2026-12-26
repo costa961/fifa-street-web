@@ -45,6 +45,15 @@ std::atomic<uint32_t> g_callback, g_callback_data;
 std::atomic<uint64_t> g_vblanks, g_interrupts, g_vd_swaps, g_executed_swaps;
 std::atomic<uint32_t> g_frame_limit{0};
 
+// Late frames. With the vblank at a fixed 60 Hz, a frame that takes 18 ms instead of 16 waits for the next
+// one and lasts 33: the picture jerks between 60 and 30 fps. So when the swap has been due for a whole
+// period since the last one, its vblank comes at once, in place of the next regular one (their number per second,
+// which the game may count, stays the same), and the regular ones take over again when they are in step.
+constexpr int64_t kPeriodNs = 1'000'000'000 / 60;
+std::atomic<int64_t> g_last_swap_ns;     // the swap's wait ended, or a late vblank was given
+std::atomic<bool> g_swap_waits, g_vblank_advanced;
+int64_t NowNs() { return std::chrono::steady_clock::now().time_since_epoch().count(); }
+
 void Interrupt(uint32_t source, uint32_t cpu) {
   const uint32_t callback = g_callback;
   if (!callback) return;
@@ -131,6 +140,7 @@ class WebGraphics final : public rex::system::IGraphicsSystem {
       }
       next += period;
       if (now - next > period * 4) next = now + period;  // held up (a hidden tab, a long load)
+      if (g_vblank_advanced.exchange(false) && !(g_swap_waits && NowNs() - g_last_swap_ns > kPeriodNs * 4 / 5)) continue;
       ++g_vblanks;
       Interrupt(gpu::INTERRUPT_SOURCE_VBLANK, 2);
       if (now >= stats) {
@@ -177,6 +187,18 @@ void SetInterruptCallback(uint32_t callback, uint32_t user_data) {
 // On the command processor's thread, itself a kernel thread: runs at once, so always "waited".
 void RequestInterrupt(uint32_t source, uint32_t cpu, bool) { Interrupt(source, cpu); }
 uint64_t VblankCount() { return g_vblanks; }
+void WaitingForVblank(bool waiting) {
+  g_swap_waits = waiting;
+  const int64_t now = NowNs();
+  if (waiting) {
+    static const bool fixed = std::getenv("FIFA_FIXED_VBLANK") != nullptr;
+    if (fixed || now - g_last_swap_ns < kPeriodNs + 300'000) return;
+    g_vblank_advanced = true;
+    ++g_vblanks;
+    Interrupt(INTERRUPT_SOURCE_VBLANK, 2);
+  }
+  g_last_swap_ns = now;
+}
 void SetFrameLimit(uint32_t fps) { g_frame_limit = fps; }
 void PaceFrame() {}
 void HoldWhileSuspended() {}

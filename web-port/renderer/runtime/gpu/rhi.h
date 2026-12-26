@@ -324,6 +324,12 @@ namespace gpu::rhi
         // Between true and false (nested), the uploads are for a draw not recorded yet: a
         // submission in between (the ring full) must not free them (rhi_ring.h).
         virtual void HoldUploads(bool hold) = 0;
+        // Changes with every submission: what was uploaded stays valid for the draws of the same one.
+        virtual uint32_t Batch() const = 0;
+        // Memory beside the ring that is never freed on its own, for data the game does not change: written
+        // right after the call, valid until ResetKept (once the device is idle). cpu = null when it is full.
+        virtual Upload AllocateKept(uint64_t size) = 0;
+        virtual void ResetKept() = 0;
 
         // Resources. Destroy* releases them once the GPU is done with them.
         virtual Texture* CreateTexture(const TextureDesc& desc) = 0;  // contents undefined (render targets: cleared to 0)
@@ -377,6 +383,13 @@ namespace gpu::rhi
         virtual void LeaveFullscreen() = 0;
         // Reads `texture` (RGBA8 or BGRA8) back as RGBA8 rows; waits for the GPU.
         virtual bool ReadBack(Texture* texture, std::vector<uint8_t>& rgba, uint32_t& width, uint32_t& height) = 0;
+        // A copy of level 0 of `texture` as it is at this point of the command stream, for the guest's
+        // memory: BeginReadback records it, FinishReadback submits, waits, and gives the rows (null: it
+        // failed). Every BeginReadback that returned a handle needs its FinishReadback and FreeReadback.
+        struct Readback;
+        virtual Readback* BeginReadback(Texture*, uint32_t /*bytesPerTexel*/) { return nullptr; }
+        virtual const uint8_t* FinishReadback(Readback*, uint32_t& /*rowPitch*/) { return nullptr; }
+        virtual void FreeReadback(Readback*) {}
         // Debug (CRASH_GPU_PROBE): an 8x8 grid of texels of `texture` (RGBA8 or BGRA8) copied at
         // this point of the command stream, logged with `tag` once the GPU is past it (no wait).
         virtual void Probe(Texture*, const std::string&) {}

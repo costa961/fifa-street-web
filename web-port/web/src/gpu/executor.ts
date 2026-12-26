@@ -16,7 +16,7 @@ const WG_MAGIC = 0x43475757, WG_VERSION = 1;
 const CTL = { cmdRing: 2, cmdSize: 3, uploadRing: 4, uploadSize: 5, attached: 6, canvasWidth: 7, canvasHeight: 8, presentFormat: 9,
   features: 10, vblanks: 11, writePos: 12, readPos: 13, fence: 14, presented: 15 } as const;
 const OP = { PAD: 0, CREATE_TEXTURE: 1, DESTROY: 2, CREATE_BUFFER: 3, COPY_UPLOAD: 4, COPY_TEXTURE: 5, CLEAR_COLOR: 6, CLEAR_DS: 7,
-  CREATE_SHADER: 8, CREATE_DRAW_PIPELINE: 9, CREATE_PASS_PIPELINE: 10, DRAW: 11, DRAW_PASS: 12, SUBMIT: 13, PRESENT: 14, RESIZE: 15 } as const;
+  CREATE_SHADER: 8, CREATE_DRAW_PIPELINE: 9, CREATE_PASS_PIPELINE: 10, DRAW: 11, DRAW_PASS: 12, SUBMIT: 13, PRESENT: 14, RESIZE: 15, READBACK: 16 } as const;
 const TEX_BACKBUFFER = 1, TEX_NULL = 2;
 const WG_FEATURE_BC = 1;
 const LANG_WGSL = 0;
@@ -221,9 +221,9 @@ export class Executor {
   }
 
   /** Replays records for up to `budgetMs`, stopping after a present once the budget is spent. */
-  run(budgetMs: number) {
+  run(budgetMs: number, waitedFor = false) {
     // A GPU slower than the game: let it catch up, so the picture never lags more than a few frames.
-    if (this.framesInFlight >= 3) return;
+    if (this.framesInFlight >= 3 && !waitedFor) return;
     const t0 = performance.now();
     const ctl = this.ctl();
     const ringAddr = ctl.u32[CTL.cmdRing], ringSize = ctl.u32[CTL.cmdSize];
@@ -234,7 +234,7 @@ export class Executor {
     // WG_SUBMIT / WG_PRESENT) is never split across two animation frames. Find the last boundary.
     this.backView = null;
     const write = Atomics.load(ctl.i32, CTL.writePos) >>> 0;
-    let end = read;
+    let end = read, replayed = 0;
     for (let p = read; p !== write;) {
       const a = ringAddr + (p & (ringSize - 1));
       const op = u32[a >> 2] & 0xFFFF, size = u32[(a >> 2) + 1];
@@ -254,10 +254,47 @@ export class Executor {
         this.warn(`op${op}:${String(e)}`, `record ${op} failed: ${String(e)}`);
       }
       read = (read + size) >>> 0;
-      Atomics.store(ctl.i32, CTL.readPos, read | 0);
-      Atomics.notify(ctl.i32, CTL.readPos);
-      if (presented && (performance.now() - t0 > budgetMs || this.framesInFlight >= 3)) break;
+      // Not after every record: the game's graphics thread shares the cache line.
+      if (op === OP.SUBMIT || op === OP.PRESENT || (++replayed & 255) === 0) {
+        Atomics.store(ctl.i32, CTL.readPos, read | 0);
+        Atomics.notify(ctl.i32, CTL.readPos);
+      }
+      if (presented && !waitedFor && (performance.now() - t0 > budgetMs || this.framesInFlight >= 3)) break;
     }
+  }
+
+  /** The game waits for a readback: everything recorded is replayed now. */
+  flush() { if (this.running) this.run(0, true); }
+
+  // ---- textures copied back into the game's memory ----
+  private readbacks: { buffer: GPUBuffer; data: number; bytes: number; done: number }[] = [];
+
+  private readback(id: number, width: number, height: number, data: number, rowPitch: number, done: number) {
+    const t = this.tex(id);
+    if (!t) { this.answerReadback(done, 2); return; }
+    this.endPass();
+    const bytes = rowPitch * height;
+    const buffer = this.dev.createBuffer({ size: bytes, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST, label: 'readback' });
+    this.encoder().copyTextureToBuffer({ texture: t.texture }, { buffer, bytesPerRow: rowPitch }, [width, height]);
+    this.readbacks.push({ buffer, data, bytes, done });
+  }
+
+  private answerReadback(done: number, result: number) {
+    const i32 = new Int32Array(this.mem.buffer as unknown as ArrayBuffer);
+    Atomics.store(i32, done >> 2, result);
+    Atomics.notify(i32, done >> 2);
+  }
+
+  /** After the submit that holds their copies. */
+  private mapReadbacks() {
+    for (const { buffer, data, bytes, done } of this.readbacks) {
+      buffer.mapAsync(GPUMapMode.READ).then(() => {
+        new Uint8Array(this.mem.buffer as unknown as ArrayBuffer, data, bytes).set(new Uint8Array(buffer.getMappedRange()));
+        buffer.destroy();
+        this.answerReadback(done, 1);
+      }, () => { buffer.destroy(); this.answerReadback(done, 2); });
+    }
+    this.readbacks.length = 0;
   }
 
   private str(u8: Uint8Array, byte: number, len: number): string {
@@ -311,6 +348,7 @@ export class Executor {
         return false;
       }
       case OP.RESIZE: return false;
+      case OP.READBACK: this.readback(u32[w], u32[w + 1], u32[w + 2], u32[w + 3], u32[w + 4], u32[w + 5]); return false;
       default:
         this.warn(`op${op}`, `unknown record ${op} (${bytes} bytes)`);
         return false;
@@ -884,11 +922,12 @@ export class Executor {
     const ctl = this.ctl();
     const uploadRing = ctl.u32[CTL.uploadRing];
     const buf = this.mem.buffer as unknown as ArrayBuffer;
-    for (let i = 0; i < syncCount && i < 2; i++) {
+    for (let i = 0; i < syncCount && i < 3; i++) {
       const off = u32[w + 3 + 2 * i], len = u32[w + 4 + 2 * i];
       if (len) this.dev.queue.writeBuffer(this.ring, off, new Uint8Array(buf, uploadRing + off, (len + 3) & ~3));
     }
     if (this.enc) { this.dev.queue.submit([this.enc.finish()]); this.enc = null; }
+    this.mapReadbacks();
     for (const t of this.doomed) t.destroy();
     this.doomed.length = 0;
     // the recoloured palettes no batch uses any more: dropped now and then (made again when needed)

@@ -4,6 +4,7 @@
 // The descriptor table lives in a SharedArrayBuffer so every thread sees the same files.
 import * as fs from './fs';
 import { cacheDir, readComplete } from './gamecache';
+import { sleeper } from './clock';
 import { C_POOL, C_TID, FD_MAX, FD_PATH, FD_SZ, K_BUSY, K_DIR, K_FILE, K_FREE, POOL, PREOPENS, S_CLAIM, S_IDLE, S_MAIN, S_RUN,
   type WorkerInit, type ToPage } from './proto';
 
@@ -12,7 +13,7 @@ const E = { SUCCESS: 0, ACCES: 2, BADF: 8, EXIST: 20, INVAL: 28, IO: 29, ISDIR: 
 const post = (m: ToPage) => (self as unknown as Worker).postMessage(m);
 
 self.onmessage = async (ev: MessageEvent<WorkerInit>) => {
-  const { mod, memory, ctl: ctlBuf, fdt: fdtBuf, slot, cfg, tree, ioPort, ioReply } = ev.data;
+  const { mod, memory, ctl: ctlBuf, fdt: fdtBuf, slot, cfg, tree, ioPort, ioReply, clock } = ev.data;
   fs.useTree(tree);
   fs.useIo(ioPort, ioReply);
   const ctl = new Int32Array(ctlBuf);
@@ -105,8 +106,7 @@ self.onmessage = async (ev: MessageEvent<WorkerInit>) => {
   const guard = <A extends unknown[]>(f: (...a: A) => number) => (...a: A): number => {
     try { return f(...a); } catch (e) { return errno(e); }
   };
-  const sleepWord = new Int32Array(new SharedArrayBuffer(4));
-  const sleepMs = (ms: number) => { if (ms > 0) Atomics.wait(sleepWord, 0, 0, ms); };
+  const sleepMs = sleeper(clock, slot);
 
   const argv = cfg.args.map(s => te.encode(`${s}\0`));
   const envv = Object.entries(cfg.env).map(([k, v]) => te.encode(`${k}=${v}\0`));
@@ -115,13 +115,24 @@ self.onmessage = async (ev: MessageEvent<WorkerInit>) => {
   const T0 = performance.timeOrigin;
   const nowNs = () => BigInt(Math.round((T0 + performance.now()) * 1e3)) * 1000n;
 
+  // The game reads the time in tight loops: no BigInt, and a view kept for as long as it covers the address
+  // (the memory only grows).
+  let words = new Uint32Array(memory.buffer);
+  function clockTime(p: number): number {
+    if (p + 8 > words.byteLength) words = new Uint32Array(memory.buffer);
+    const us = Math.round((T0 + performance.now()) * 1e3), low = (us % 0x100000000) * 1000;
+    words[p >>> 2] = low % 0x100000000;
+    words[(p >>> 2) + 1] = Math.floor(us / 0x100000000) * 1000 + Math.floor(low / 0x100000000);
+    return 0;
+  }
+
   const wasi = {
     args_sizes_get: (pc: number, ps: number) => sizes(argv, pc, ps),
     args_get: (pv: number, pb: number) => fill(argv, pv, pb),
     environ_sizes_get: (pc: number, ps: number) => sizes(envv, pc, ps),
     environ_get: (pv: number, pb: number) => fill(envv, pv, pb),
     clock_res_get: (_id: number, p: number) => { dv().setBigUint64(p, 1000n, true); return 0; },
-    clock_time_get: (_id: number, _prec: bigint, p: number) => { dv().setBigUint64(p, nowNs(), true); return 0; },
+    clock_time_get: (_id: number, _prec: bigint, p: number) => clockTime(p >>> 0),
     random_get: (p: number, n: number) => { const b = new Uint8Array(n); crypto.getRandomValues(b); u8().set(b, p); return 0; },
     sched_yield: () => 0,
     // Not a JS exception: it would run the C++ cleanups (catch_all) of every frame on its way out.
@@ -262,6 +273,8 @@ self.onmessage = async (ev: MessageEvent<WorkerInit>) => {
     register: () => 0,
     // the page attaches the executor (gpu/executor.ts); 1: the recorder waits for it
     gpu_register: (ctlPtr: number) => { post({ t: 'gpu', ctl: ctlPtr }); return 1; },
+    // the game waits for a readback: the page replays the commands now
+    gpu_flush: () => post({ t: 'flush' }),
     // the controllers' block (runtime/web_input.cpp): the page writes it (input.ts)
     input_register: (block: number) => post({ t: 'input', block }),
     // the sound ring (runtime/web_audio.cpp): the page's AudioWorklet plays it

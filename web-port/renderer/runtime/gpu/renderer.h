@@ -46,6 +46,21 @@ namespace gpu
         void* LoadShaderHandle(ShaderStage stage, const uint32_t* hostOrderUcode, uint32_t dwordCount);
         void BindShader(ShaderStage stage, void* shader);
         void Draw(const DrawPacket& packet);
+        // Puts the images the GPU drew for the game's own code (ReadBackResolve) in guest memory, waiting
+        // for them: called before anything that tells the guest the GPU has got this far.
+        void FinishReadbacks();
+    // The command processor wrote `count` registers from `index` on (shader constants: c0-c255, c256-c511).
+    extern uint32_t g_constantWrites[2];
+    inline void NoteRegisterWrites(uint32_t index, uint32_t count)
+    {
+        if (index < 0x4800 && index + count > 0x4000)
+        {
+            if (index < 0x4400)
+                g_constantWrites[0]++;
+            if (index + count > 0x4400)
+                g_constantWrites[1]++;
+        }
+    }
         // frontBuffer: GPU (physical) address; fetchConstant: the 6 dwords VdSwap was given
         // (host order), or null.
         void Swap(uint32_t frontBuffer, uint32_t width, uint32_t height, const uint32_t* fetchConstant);
