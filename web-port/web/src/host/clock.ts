@@ -3,7 +3,7 @@
 // ask for finer ones, which it never does on battery. Everything that polls then crawls: sound, loading,
 // the graphics thread. So one worker (clock-worker.ts) watches the clock for all the others and wakes
 // each at its time; a wake-up by another thread is exact. It keeps a core busy, so it does that only
-// while timed waits are really that coarse (a second one measures them), and only near a time that is due.
+// while timed waits are late (a second one measures them, clock-worker.ts), and only near a time that is due.
 //
 // Shared: Int32 [0] coarse (1: use this clock), [1] sleepers, then from CLOCK_AT per worker:
 // Int32 state (1 asleep), and from CLOCK_TIMES a Float64 per worker: when it is due.

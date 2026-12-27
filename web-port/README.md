@@ -62,6 +62,9 @@ controller 2 in the local two-player match.
 | Host's side / friend's side | `web/src/friend.ts` / `web/src/guest.ts`, both on `web/src/room.ts` |
 | Game files kept in the browser | `web/src/host/gamecache.ts`, `web/src/host/download-worker.ts` |
 
+The special teams (African All Stars, Euro All Stars...) are open from the start, without beating them in World Tour
+(`runtime/game/unlocks.cpp`); `?env=FIFA_UNLOCK_TEAMS=0` puts the game's locks back.
+
 ## Finding rendering problems
 
 Page parameters, for the browser's console:
@@ -82,7 +85,7 @@ Page parameters, for the browser's console:
 | --- | --- |
 | Guest code: ReXGlue's generator, then `tools/fix_generated.py` | Docker volume, `/work/recomp` |
 | Kernel, files, sound decoding: ReXGlue with `patches/rexglue-web.patch` | `/work/rexweb` |
-| Start-up, sound ring, controllers, GPU glue | `runtime/` |
+| Start-up, sound ring, controllers, GPU glue | `runtime/` (`runtime/game/`: changes to the game's own functions) |
 | Xenos renderer recording WebGPU commands | `renderer/` (see its README for origin and licence) |
 | Page: worker pool, WASI, WebGPU executor, input, saves | `web/src/` |
 

@@ -3,6 +3,9 @@ import { CLOCK_AT, CLOCK_COARSE, CLOCK_SLEEPERS, CLOCK_TIMES, clockNow } from '.
 import { POOL } from './proto';
 
 const MEASURE_EVERY = 5000;
+// Chrome on Windows with fine timers still takes 2 ms for 1: a match then runs at 56 fps, and at 60 with this clock.
+// It keeps a core busy, so with few of them only for waits that are really far off.
+const FAR_OFF = navigator.hardwareConcurrency > 4 ? 1.3 : 2.5;
 const pause = (Atomics as unknown as { pause?: () => void }).pause ?? (() => {});
 
 self.onmessage = (ev: MessageEvent<{ shared: SharedArrayBuffer; measure: boolean }>) => {
@@ -18,7 +21,7 @@ function measure(i32: Int32Array) {
   for (let fine = 0; ; Atomics.wait(own, 0, 0, MEASURE_EVERY)) {
     const took: number[] = [];
     for (let k = 0; k < 5; k++) { const t = performance.now(); Atomics.wait(own, 0, 0, 1); took.push(performance.now() - t); }
-    const coarse = took.sort((a, b) => a - b)[2] > 2.5 ? 1 : 0;
+    const coarse = took.sort((a, b) => a - b)[2] > FAR_OFF ? 1 : 0;
     // back to the browser's own waits only when they are good for a while
     fine = coarse ? 0 : fine + 1;
     if (!coarse && fine < 4) continue;

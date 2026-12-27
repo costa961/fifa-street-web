@@ -86,6 +86,8 @@ for d, tag, extra in (('default', 'main', []), ('fifadllzf_xex', 'fifa', ['stubs
     for f in files: game.append(obj(f, tag, f'{common} -fwrapv-pointer -include {WEB}/runtime/fast_fma.h {a.game_opt} {ren} -I{GEN / d} -I{GEN / d}/.. {inc}'))
     for f in extra:
         if files: game.append(obj(OUT / 'src' / f, tag, f'{common} {a.opt} {ren} -I{GEN / d} {inc}'))
+    if tag == 'fifa' and files:   # hooks of the browser build only
+        for f in sorted((WEB / 'runtime/game').glob('*.cpp')): game.append(obj(f, tag, f'{common} {a.opt} {ren} -I{GEN / d} {inc}'))
 out.append(f'build game: phony {" ".join(game)}\n')
 
 # Guest address == linear address: the runtime's data, stack and heap stay below 0x20000000.
