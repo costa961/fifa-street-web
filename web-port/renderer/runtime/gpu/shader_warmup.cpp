@@ -156,6 +156,9 @@ namespace gpu::warmup
 
     void Record(ShaderStage stage, uint64_t hash, const uint32_t* hostOrderUcode, uint32_t dwordCount)
     {
+#if defined(CRASH_WEB)
+        return;  // the page keeps its own list (web/src/gpu/pipelines.ts); a file written here holds up the frame
+#endif
         const std::filesystem::path& userData = vfs::UserDataDir();
         if (userData.empty() || !dwordCount)
             return;
@@ -181,6 +184,9 @@ namespace gpu::warmup
 
     void StartBackground(const std::filesystem::path& shaderCache, rhi::Device* device, bool scaled)
     {
+#if defined(CRASH_WEB)
+        return;  // it checks the HLSL, which WebGPU has no use for
+#endif
         std::thread([shaderCache, device, scaled] {
             plat::SetCurrentThreadName("shader warm-up");
             auto start = std::chrono::steady_clock::now();

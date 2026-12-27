@@ -580,12 +580,16 @@ namespace gpu::renderer
             return count;
         }
 
+        uint32_t g_newShaders;       // translated since the last frame, for the pacing log
+        uint64_t g_newShaderTicks;
+
         ShaderEntry* PrepareShader(ShaderEntry* entry)
         {
             if (!entry || entry->failed)
                 return nullptr;
             if (!entry->translated)
             {
+                struct Note { uint64_t start; ~Note() { g_newShaders++; g_newShaderTicks += plat::PerfCounter() - start; } } note{ plat::PerfCounter() };
                 entry->translated = true;
 #if defined(CRASH_WEB)
                 entry->info = wgsl::TranslateShader(entry->info.stage, entry->ucode.data(), uint32_t(entry->ucode.size()));
@@ -618,7 +622,12 @@ namespace gpu::renderer
                 }
                 // userdata\shaderoverride\<name>.hlsl replaces the translated HLSL (debugging and
                 // shader mods; same interface as the files in shaderdump\).
-                if (!g_shaderCacheDir.empty())
+#if defined(CRASH_WEB)
+                static const bool overrides = getenv("FIFA_SHADER_OVERRIDE") != nullptr;  // looking for the files takes time
+#else
+                constexpr bool overrides = true;
+#endif
+                if (overrides && !g_shaderCacheDir.empty())
                 {
                     std::filesystem::path overridePath = g_shaderCacheDir.parent_path() / "shaderoverride" / (std::string(name) + ".hlsl");
                     std::ifstream file(overridePath);
@@ -5150,6 +5159,9 @@ float4 main(float4 position : SV_Position) : SV_Target
             static uint32_t s_count, s_hitches;
             static rhi::Timing s_timing;
             rhi::Timing timing = g_rhi->TakeTiming();
+            const uint64_t idleTicks = gpu::TakeIdleTicks();
+            timing.shaders += std::exchange(g_newShaders, 0);
+            timing.shaderTicks += std::exchange(g_newShaderTicks, 0);
             s_timing.frameWaitTicks += timing.frameWaitTicks;
             s_timing.submitTicks += timing.submitTicks;
             s_timing.ringWaitTicks += timing.ringWaitTicks;
@@ -5170,9 +5182,11 @@ float4 main(float4 position : SV_Position) : SV_Target
                 {
                     s_hitches++;
                     static uint32_t s_loggedHitches;
-                    if (s_loggedHitches++ < 200)
-                        Log("[gpu] hitch: frame %llu took %.1f ms; compiled %u pipelines (%.1f ms), %u shaders (%.1f ms)", (unsigned long long)g_frame, ms,
-                            timing.pipelines, pipelineMs, timing.shaders, shaderMs);
+                    // A GPU that is always this slow would fill the log: only what else held the frame up, or a real stop.
+                    if ((ms - double(timing.presentTicks) * toMs > 40.0 || ms > 120.0) && s_loggedHitches++ < 300)
+                        Log("[gpu] hitch: frame %llu took %.1f ms: %.1f waiting for images read back, %.1f for ring room, %.1f for the page to show earlier frames, %.1f for the game's commands; %u new pipelines, %u new shaders (%.1f ms)",
+                            (unsigned long long)g_frame, ms, double(timing.frameWaitTicks) * toMs, double(timing.ringWaitTicks) * toMs, double(timing.presentTicks) * toMs, double(idleTicks) * toMs,
+                            timing.pipelines, timing.shaders, shaderMs);
                 }
                 // CRASH_COMPILE_LOG=1: every frame's time and compiles in compiles.csv (screenshot folder).
                 static FILE* s_frameLog = [] {

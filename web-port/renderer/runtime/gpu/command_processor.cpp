@@ -15,6 +15,7 @@
 #include "../diagnostics.h"
 #include "../kernel/memory.h"
 
+#include <utility>
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -269,6 +270,8 @@ namespace
         }
     }
 
+    uint64_t g_idleTicks;  // the command processor thread's (TakeIdleTicks)
+
     void WaitRegisterOrMemory(uint32_t waitInfo, uint32_t pollAddress, uint32_t reference, uint32_t mask, uint32_t interval)
     {
         auto start = std::chrono::steady_clock::now();
@@ -293,6 +296,8 @@ namespace
             {
                 if (looped)
                     gpu::WaitingForVblank(false);
+                if (looped)
+                    g_idleTicks += uint64_t((std::chrono::steady_clock::now() - start).count());
                 NoteWait(waitInfo, pollAddress, looped ? std::chrono::steady_clock::now() - start : std::chrono::steady_clock::duration{});
                 return;
             }
@@ -683,12 +688,14 @@ namespace
         // normal-priority ones, which matters most with the window out of focus.
         while (true)
         {
+            const auto idleFrom = std::chrono::steady_clock::now();
             {
                 std::unique_lock lock(g_mutex);
                 // Also polls: a CP_RB_WPTR write can slip past the trap (see gpu.cpp).
                 g_condition.wait_for(lock, std::chrono::milliseconds(2), [] { return g_wake; });
                 g_wake = false;
             }
+            g_idleTicks += uint64_t((std::chrono::steady_clock::now() - idleFrom).count());
 
             uint32_t ringBase = g_ringBase;
             uint32_t sizeDwords = g_ringSizeDwords;
@@ -742,6 +749,8 @@ namespace gpu
         }
         g_condition.notify_one();
     }
+
+    uint64_t TakeIdleTicks() { return std::exchange(g_idleTicks, 0); }
 
     uint64_t TakeCommandDwords()
     {

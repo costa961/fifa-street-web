@@ -49,6 +49,8 @@ namespace gpu
     void WakeCommandProcessor();
     // PM4 dwords executed from indirect buffers since the last call (the renderer's pacing log).
     uint64_t TakeCommandDwords();
+    // PerfCounter ticks it waited for the game (no commands, or a WAIT_REG_MEM) since the last call; its thread only.
+    uint64_t TakeIdleTicks();
     void LogCommandProcessorStats();
 
     // Interrupts (gpu.cpp).

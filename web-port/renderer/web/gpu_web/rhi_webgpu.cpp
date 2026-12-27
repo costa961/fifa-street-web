@@ -20,6 +20,7 @@
 #include <string>
 #include <chrono>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 // Hands the control block to the host. Returns nonzero when a page will attach an executor (the
@@ -136,16 +137,20 @@ namespace gpu::rhi
                     Retire();
                     offset = m_ring.TryAllocate(size, alignment);
                 }
-                for (int attempt = 0; offset == UINT64_MAX && attempt < 2000; attempt++)
+                // Full: submit what is recorded and wait for the page to take it. That can be seconds, while it
+                // holds the frames of pipelines still compiling; giving up loses the data.
+                const auto giveUp = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+                for (int attempt = 0; offset == UINT64_MAX && (attempt < 2000 || (Attached() && std::chrono::steady_clock::now() < giveUp)); attempt++)
                 {
-                    // Full: submit what is recorded and wait for the page to take it.
                     if (attempt == 0)
                         Submit();
                     if (Attached())
                     {
                         auto t0 = std::chrono::steady_clock::now();
                         __builtin_wasm_memory_atomic_wait32(Atom(m_ctl, WG_CTL_FENCE), int32_t(m_ctl->consumedFence), 1000000);
-                        m_uploadWaitNs += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+                        const uint64_t ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+                        m_uploadWaitNs += ns;
+                        m_timing.ringWaitTicks += ns;
                     }
                     Retire();
                     offset = m_ring.TryAllocate(size, alignment);
@@ -340,6 +345,7 @@ namespace gpu::rhi
                     }
                 }
                 m_pipelineMisses++;
+                m_timing.pipelines++;
                 DrawPipelineKey key;
                 memcpy(&key, bytes.data(), sizeof(key));
                 auto* pipeline = new WgPipeline;
@@ -506,6 +512,18 @@ namespace gpu::rhi
             {
                 EndBatch(WG_PRESENT, vsync);
                 m_frames++;
+                // At most this many frames ahead of the page. A slower GPU otherwise lets the game run on until the
+                // upload ring is full, 30 frames later: a second between a button and the picture, then a stop.
+                constexpr uint32_t AHEAD = 3;
+                const auto start = std::chrono::steady_clock::now();
+                for (;;)
+                {
+                    const uint32_t presented = __atomic_load_n(&m_ctl->presentedFrames, __ATOMIC_ACQUIRE);
+                    if (!Attached() || int32_t(uint32_t(m_frames) - presented) <= int32_t(AHEAD))
+                        break;
+                    __builtin_wasm_memory_atomic_wait32(reinterpret_cast<int32_t*>(&m_ctl->presentedFrames), int32_t(presented), 100'000'000);
+                }
+                m_timing.presentTicks = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
             }
             void UpdateFullscreen(bool, bool) override {}
             void LeaveFullscreen() override {}
@@ -541,9 +559,10 @@ namespace gpu::rhi
                     Submit();
                     web_gpu_flush();
                 }
-                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+                const auto start = std::chrono::steady_clock::now(), deadline = start + std::chrono::seconds(20);
                 while (!__atomic_load_n(&readback->done, __ATOMIC_ACQUIRE) && Attached() && std::chrono::steady_clock::now() < deadline)
                     __builtin_wasm_memory_atomic_wait32(&readback->done, 0, 100'000'000);
+                m_timing.frameWaitTicks += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
                 rowPitch = readback->rowPitch;
                 return __atomic_load_n(&readback->done, __ATOMIC_ACQUIRE) == 1 ? readback->data : nullptr;
             }
@@ -569,7 +588,9 @@ namespace gpu::rhi
             void* NativeView(Texture*) override { return nullptr; }
             void PrepareNative(Texture*, NativeState) override {}
             void InvalidateState() override {}
-            Timing TakeTiming() override { return {}; }
+            // The command processor's thread only. Ticks are nanoseconds (plat::PerfCounter); the pipelines are those
+            // first asked for: the page compiles them.
+            Timing TakeTiming() override { return std::exchange(m_timing, {}); }
 
             void LogStats() override
             {
@@ -593,6 +614,7 @@ namespace gpu::rhi
             uint32_t m_fence = 0, m_retiredAt = UINT32_MAX;
             uint64_t m_kept = 0, m_keptSent = 0;  // bytes used, bytes the page has
             uint64_t m_frames = 0;
+            Timing m_timing;
             std::string m_name = "WebGPU";
             WgTexture m_backBuffer, m_null;
             std::mutex m_pipelineMutex;
@@ -780,7 +802,9 @@ namespace gpu::rhi
                         return nullptr;
                     auto t0 = std::chrono::steady_clock::now();
                     __builtin_wasm_memory_atomic_wait32(Atom(m_ctl, WG_CTL_READPOS), int32_t(read), 1000000);
-                    m_ringWaitNs += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+                    const uint64_t ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+                    m_ringWaitNs += ns;
+                    m_timing.ringWaitTicks += ns;
                 }
             }
 

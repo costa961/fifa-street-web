@@ -13,10 +13,12 @@
 //   ?op=stat   {type, size, mtimeMs, ino} or 404
 //   ?op=list   [{name, type, size}]
 //   (Range: bytes=a-b)   the bytes
+// GET /pipelines.json: what the page compiles ahead of use, from the module's folder ({} without one)
 // GET /fs-manifest: every file {files: [{p, s, m}]} (path, size, mtime), for the page's download
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -123,6 +125,17 @@ function module(req, res) {
   fs.createReadStream(file).on('error', () => res.destroy()).pipe(res);
 }
 
+// The pipelines to compile ahead (web/src/gpu/pipelines.ts), when there is such a list beside the module. It holds the
+// game's shaders: like the module, it is made from your copy.
+function pipelines(req, res) {
+  const file = path.join(path.dirname(wasm), 'pipelines.json'), st = fs.statSync(file, { throwIfNoEntry: false });
+  if (!st) return send(res, 200, '{}', { 'Content-Type': 'application/json' });
+  const tag = `"${st.size.toString(36)}-${Math.round(st.mtimeMs).toString(36)}"`;
+  if (req.headers['if-none-match'] === tag) return send(res, 304, '', { ETag: tag });
+  zlib.gzip(fs.readFileSync(file), (err, data) => err ? send(res, 500, 'gzip')
+    : send(res, 200, data, { 'Content-Type': 'application/json', 'Content-Encoding': 'gzip', ETag: tag }));
+}
+
 const address = req => URL.canParse(req.url, 'http://x') ? new URL(req.url, 'http://x') : null;
 const server = http.createServer(async (req, res) => {
   const url = address(req);
@@ -130,6 +143,7 @@ const server = http.createServer(async (req, res) => {
   if (roomsApi && (url.pathname === '/api/rooms' || url.pathname.startsWith('/api/rooms/'))) return roomsApi(req, res, url, true);
   if (url.pathname === '/fs-manifest') return json(res, { files: manifest(roots.game.dir) });
   if (url.pathname === '/fifastreet.wasm') return module(req, res);
+  if (url.pathname === '/pipelines.json') return pipelines(req, res);
   if (url.pathname.startsWith('/fs/')) return fileApi(req, res, url);
   let file;
   try {

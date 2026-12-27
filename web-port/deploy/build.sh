@@ -11,6 +11,8 @@ mkdir -p out/deploy
 # without its debug data (the function names stay, for error reports), and a compressed copy: 340 MB -> 30 MB
 docker run --rm -v "${FIFA_VOLUME:-fifastreet-work}:/work:ro" -v "$src/out/deploy:/out" fifastreet-build sh -euc '
   [ -f /work/web/fifastreet.wasm ] || { echo "build.sh: no game module yet: docker compose up -d first" >&2; exit 1; }
+  # the pipelines to compile ahead, if you made that list (../README.md)
+  cp /work/web/pipelines.json /out/pipelines.json 2>/dev/null || echo "{}" > /out/pipelines.json
   $(ls -d /opt/wasi-sdk-*/bin/llvm-strip | head -1) --strip-debug -o /out/fifastreet.wasm /work/web/fifastreet.wasm
   node -e "
     const z = require(\"zlib\"), fs = require(\"fs\"), c = z.constants;

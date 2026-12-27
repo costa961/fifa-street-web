@@ -13,7 +13,7 @@ FROM node:24-alpine
 WORKDIR /app
 COPY tools/serve.mjs tools/rooms.mjs tools/
 COPY --from=page /web/dist web/dist
-COPY out/deploy/fifastreet.wasm out/deploy/fifastreet.wasm.zst out/
+COPY out/deploy/fifastreet.wasm out/deploy/fifastreet.wasm.zst out/deploy/pipelines.json out/
 USER node
 EXPOSE 8080 8081
 HEALTHCHECK --interval=30s --start-period=5s --start-interval=1s CMD wget -qO /dev/null http://127.0.0.1:8080/

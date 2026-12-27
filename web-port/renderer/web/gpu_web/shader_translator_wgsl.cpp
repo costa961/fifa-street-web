@@ -1780,7 +1780,14 @@ fn main(@builtin(vertex_index) vertex_index : u32) -> XeVertexOutput {
         var param = vec4f(input.position.xy - 0.5, 0.0, 0.0);
         if (!front_face) { param.x = -param.x; }
         let k = xe_system.flags.z;
-        if (k < 16u) { r[k] = param; }
+)";
+            // Never r[k]: one index that isn't constant makes drivers keep all 64 registers in memory instead of
+            // the GPU's own, for every pixel (a match took 17.5 ms of an integrated GPU, 2.8 without it).
+            wgsl += "        switch (k) {\n";
+            for (uint32_t i = 0; i < 16; i++)
+                Append(wgsl, "            case %uu: { r[%u] = param; }\n", i, i);
+            wgsl += R"(            default: {}
+        }
     }
 )";
             for (uint32_t reg = 0; reg < 16; reg++)

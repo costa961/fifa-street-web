@@ -32,11 +32,19 @@ The module and everything derived from your disc is in the `fifastreet-work` vol
 Keyboard: WASD left stick, Enter or Space = A, K = B, J = X, I = Y, Esc = Start, F full screen, F8 saves the log.
 **Save log** on the start screen gives the log of the last game, also after a reload.
 
-On a laptop's integrated Radeon 860M: 60 fps in menus, 45 to 52 in a match at 720p, on battery too
-(1080p was 21 to 25 before the last round of optimisations, and was not measured again).
+On a laptop's integrated Radeon 860M at 1080p: 60 fps in menus, 55 to 60 in a match, goals and replays included
+(about 5 ms of GPU time per frame).
 
-Known problems: a few stops of 0.2 to 0.8 s while a match loads, and rarely one during play; now and then the whole
+Known problems: a few stops of 0.1 to 0.4 s while a match loads, longer when a scene needs pipelines that are not known yet (below); now and then the whole
 crowd is black for a match; the game's own online modes are not connected (EA's servers are gone).
+
+## Pipelines compiled ahead
+
+The browser compiles a GPU pipeline the first time a scene needs it, 0.1 to 0.5 s each. The page remembers the ones each game used
+and compiles them in the background from the start screen on (`web/src/gpu/pipelines.ts`). For the first game in a
+browser the server can have a list too: play every part of the game you care about, then, in the browser's console,
+`copy(JSON.stringify(gamePipelines.list()))`, and save it as `pipelines.json` beside the module (`/work/web` in the
+`fifastreet-work` volume; `deploy/build.sh` takes it from there). It holds the game's shaders: keep it to yourself, like the module.
 
 ## On a private server, and with a friend
 

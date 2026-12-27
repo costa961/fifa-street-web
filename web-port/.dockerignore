@@ -4,5 +4,6 @@
 !web
 !out/deploy/fifastreet.wasm
 !out/deploy/fifastreet.wasm.zst
+!out/deploy/pipelines.json
 web/node_modules
 web/dist

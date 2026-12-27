@@ -222,6 +222,27 @@ index 352af674..e041a49d 100644
  #elif REX_PLATFORM_LINUX || REX_PLATFORM_MAC
    ucontext_t context_{};
    std::vector<uint8_t> stack_;
+diff --git a/src/audio/xma_decoder.cpp b/src/audio/xma_decoder.cpp
+index a0a178d..7fc13f1 100755
+--- a/src/audio/xma_decoder.cpp
++++ b/src/audio/xma_decoder.cpp
+@@ -9,6 +9,7 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <cstring>
+ #include <rex/audio/xma/context.h>
+ #include <rex/audio/xma/decoder.h>
+ #include <rex/cvar.h>
+@@ -63,6 +64,8 @@ void av_log_callback(void* avcl, int level, const char* fmt, va_list va) {
+   if (!REXCVAR_GET(ffmpeg_verbose) && level > AV_LOG_WARNING) {
+     return;
+   }
++  // Said at every new sound, twenty times a second in a match.
++  if (std::strstr(fmt, "not compiled with thread support")) return;
+ 
+   string::StringBuffer buff;
+   buff.AppendVarargs(fmt, va);
 diff --git a/src/core/clock_posix.cpp b/src/core/clock_posix.cpp
 index 00f23828..052f09d3 100644
 --- a/src/core/clock_posix.cpp

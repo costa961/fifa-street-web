@@ -9,6 +9,7 @@
 //   and the ring as vertex data; group 1 = texture N at binding N, its sampler at 32 + N.
 // - The built-in passes' HLSL is replaced by passes.ts's WGSL of the same name.
 import { formatOf, renderTargetFormatOf, type FormatInfo } from './formats';
+import { STATE_WORDS, type DrawPipe, type Pipelines, type ShaderPart, type TexDim } from './pipelines';
 import { CLEAR_COLOR_PS, DEPTH_COPY_PS, DRAW_PS, FULLSCREEN_VS, PASS_PS } from './passes';
 
 // webgpu_proto.h
@@ -27,43 +28,14 @@ const USAGE_RENDER_TARGET = 2, USAGE_DEPTH_STENCIL = 4;
 const SYSTEM_BYTES = 1024, CONSTS_BYTES = 4096, EFFECTS_BYTES = 256;
 const RING_PAD = 64 * 1024;
 
-const COMPARE: GPUCompareFunction[] = ['never', 'less', 'equal', 'less-equal', 'greater', 'not-equal', 'greater-equal', 'always'];
-const STENCIL_OP: GPUStencilOperation[] = ['keep', 'zero', 'replace', 'increment-clamp', 'decrement-clamp', 'invert', 'increment-wrap', 'decrement-wrap'];
-const TOPOLOGY: GPUPrimitiveTopology[] = ['point-list', 'line-list', 'line-strip', 'triangle-list', 'triangle-strip'];
-const CULL: GPUCullMode[] = ['none', 'front', 'back'];
-
-function blendFactor(f: number, alpha: boolean): GPUBlendFactor {
-  switch (f) {
-    case 0: return 'zero';
-    case 1: return 'one';
-    case 4: return alpha ? 'src-alpha' : 'src';
-    case 5: return alpha ? 'one-minus-src-alpha' : 'one-minus-src';
-    case 6: return 'src-alpha';
-    case 7: return 'one-minus-src-alpha';
-    case 8: return alpha ? 'dst-alpha' : 'dst';
-    case 9: return alpha ? 'one-minus-dst-alpha' : 'one-minus-dst';
-    case 10: return 'dst-alpha';
-    case 11: return 'one-minus-dst-alpha';
-    case 12: return 'constant';
-    case 13: return 'one-minus-constant';
-    case 14: return 'constant';
-    case 15: return 'one-minus-constant';
-    case 16: return alpha ? 'one' : 'src-alpha-saturated';
-    default: return 'one';
-  }
-}
-const BLEND_OP: GPUBlendOperation[] = ['add', 'subtract', 'min', 'max', 'reverse-subtract'];
-
 interface Tex { texture: GPUTexture; info: FormatInfo; dxgi: number; renderDxgi: number; width: number; height: number; levels: number;
   views: Map<string, GPUTextureView>; gen?: number; dim: TexDim; }
-type TexDim = '2d' | '3d' | 'cube';
-interface Shader { module: GPUShaderModule | null; name: string; stage: number; textures: number[]; dims: Map<number, TexDim>; outputs: number[]; }
-interface DrawPipe { pipeline: GPURenderPipeline | null; group1: GPUBindGroupLayout; textures: number[]; dims: Map<number, TexDim>; colorCount: number; colorFormats: number[];
-  depthFormat: number; }
+interface Shader { part: ShaderPart | null; name: string; stage: number; }
 interface PassPipe { pipeline: GPURenderPipeline | null; name: string; constantBytes: number; textureCount: number; samplers: GPUSampler[]; }
 
 export interface ExecutorOptions {
   device: GPUDevice;
+  pipelines: Pipelines;
   context: GPUCanvasContext;
   canvas: HTMLCanvasElement;
   memory: WebAssembly.Memory;
@@ -79,7 +51,7 @@ export class Executor {
   private log: (s: string) => void;
   private features: Set<string>;
   private ring!: GPUBuffer;
-  private group0Layout!: GPUBindGroupLayout;
+  private pipelines: Pipelines;
   private group0!: GPUBindGroup;
   private res = new Map<number, unknown>();
   private enc: GPUCommandEncoder | null = null;
@@ -90,7 +62,6 @@ export class Executor {
   private nullTex!: Tex;
   private nullViews!: Record<TexDim, GPUTextureView>;
   private samplers = new Map<string, GPUSampler>();
-  private group1Layouts = new Map<string, GPUBindGroupLayout>();
   private clearPipes = new Map<string, GPURenderPipeline>();
   private warned = new Set<string>();
   private stats = { frames: 0, draws: 0, skipped: 0, passes: 0, errors: 0 };
@@ -99,7 +70,6 @@ export class Executor {
   private framesInFlight = 0;
   /** the canvas's next size in pixels (resize), applied between two animation frames */
   private wantedSize: [number, number] | null = null;
-  private emptyFs: GPUShaderModule | null = null;
   private presentLogs = 0;
   /** Depth textures sampled by draws, as r32float copies (WebGPU can't bind a depth view where the
    *  translated shaders sample a filterable float texture): texture id -> copy, made again when the
@@ -115,7 +85,7 @@ export class Executor {
   private skip = new Set((new URLSearchParams(location.search).get('skip') ?? '').split(',').filter(Boolean));
 
   constructor(o: ExecutorOptions) {
-    this.dev = o.device; this.ctx = o.context; this.mem = o.memory; this.ctlPtr = o.ctlPtr; this.log = o.log;
+    this.dev = o.device; this.pipelines = o.pipelines; this.ctx = o.context; this.mem = o.memory; this.ctlPtr = o.ctlPtr; this.log = o.log;
     this.features = new Set(o.device.features);
     // The browser's own canvas format (bgra8unorm on most desktops, rgba8unorm on Linux / Android):
     // the other one may not be presentable (headless SwiftShader lost the device with it).
@@ -141,15 +111,7 @@ export class Executor {
     const uploadSize = ctl.u32[CTL.uploadSize];
     this.ring = this.dev.createBuffer({ size: uploadSize + RING_PAD,
       usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.UNIFORM | GPUBufferUsage.STORAGE | GPUBufferUsage.INDEX | GPUBufferUsage.COPY_SRC, label: 'upload ring' });
-    const both = GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT;
-    this.group0Layout = this.dev.createBindGroupLayout({ label: 'draw group 0', entries: [
-      { binding: 0, visibility: both, buffer: { type: 'uniform', hasDynamicOffset: true } },
-      { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: 'uniform', hasDynamicOffset: true } },
-      { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform', hasDynamicOffset: true } },
-      { binding: 3, visibility: both, buffer: { type: 'uniform', hasDynamicOffset: true } },
-      { binding: 4, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
-    ] });
-    this.group0 = this.dev.createBindGroup({ layout: this.group0Layout, entries: [
+    this.group0 = this.dev.createBindGroup({ layout: this.pipelines.group0Layout, entries: [
       { binding: 0, resource: { buffer: this.ring, size: SYSTEM_BYTES } },
       { binding: 1, resource: { buffer: this.ring, size: CONSTS_BYTES } },
       { binding: 2, resource: { buffer: this.ring, size: CONSTS_BYTES } },
@@ -184,7 +146,8 @@ export class Executor {
     requestAnimationFrame(frame);
     setInterval(() => {
       const s = this.stats;
-      this.log(`[webgpu] ${s.frames} frames, ${s.draws} draws (${s.skipped} skipped), ${s.passes} passes, ${s.errors} errors`);
+      this.log(`[webgpu] ${s.frames} frames, ${s.draws} draws (${s.skipped} skipped), ${s.passes} passes, ${s.errors} errors; ` +
+        `${this.pipelines.stats.ahead} pipelines were ready, ${this.pipelines.stats.waited} not`);
     }, 5000);
   }
 
@@ -206,6 +169,7 @@ export class Executor {
 
   stop() {
     this.running = false;
+    this.pipelines.stop();
     Atomics.store(this.ctl().i32, CTL.attached, 0);
   }
 
@@ -234,14 +198,24 @@ export class Executor {
     // WG_SUBMIT / WG_PRESENT) is never split across two animation frames. Find the last boundary.
     this.backView = null;
     const write = Atomics.load(ctl.i32, CTL.writePos) >>> 0;
-    let end = read, replayed = 0;
+    let end = read, replayed = 0, held = false;
+    // Shaders and pipelines are made as soon as their records are seen, all together (they compile in the
+    // background), and a batch with a pipeline that is still compiling waits, with all after it.
     for (let p = read; p !== write;) {
-      const a = ringAddr + (p & (ringSize - 1));
+      const a = ringAddr + (p & (ringSize - 1)), w = (a >> 2) + 2;
       const op = u32[a >> 2] & 0xFFFF, size = u32[(a >> 2) + 1];
       if (!size) break;
+      if (p === this.scanned) {
+        this.scanned = (p + size) >>> 0;
+        if (op === OP.CREATE_SHADER) this.createShaderRecord(u32, u8, w);
+        else if (op === OP.CREATE_DRAW_PIPELINE) this.createDrawPipeline(u32, w);
+      }
+      if (op === OP.CREATE_DRAW_PIPELINE && (this.res.get(u32[w]) as DrawPipe | undefined)?.pending) held = true;
       p = (p + size) >>> 0;
-      if (op === OP.SUBMIT || op === OP.PRESENT) end = p;
+      if (!held && (op === OP.SUBMIT || op === OP.PRESENT)) end = p;
     }
+    this.noteHold(held, t0);
+    if (waitedFor && held) this.flushWanted = true;   // the rest when they are ready (noteHold)
     for (;;) {
       if (read === end) break;
       const at = ringAddr + (read & (ringSize - 1));
@@ -265,6 +239,21 @@ export class Executor {
 
   /** The game waits for a readback: everything recorded is replayed now. */
   flush() { if (this.running) this.run(0, true); }
+  private flushWanted = false;
+
+  /** The records up to here had their shaders and pipelines made (run). */
+  private scanned = 0;
+  private heldSince = 0;
+  private noteHold(held: boolean, now: number) {
+    if (held === !!this.heldSince) return;
+    if (!held && now - this.heldSince > 50) this.log(`[webgpu] the picture waited ${(now - this.heldSince).toFixed(0)} ms for new pipelines`);
+    this.heldSince = held ? now : 0;
+  }
+  private pipelineReady() {
+    if (!this.flushWanted || !this.running) return;
+    this.flushWanted = false;
+    this.run(0, true);
+  }
 
   // ---- textures copied back into the game's memory ----
   private readbacks: { buffer: GPUBuffer; data: number; bytes: number; done: number }[] = [];
@@ -322,13 +311,7 @@ export class Executor {
         this.clear(op === OP.CLEAR_DS, u32[w], [f32[w + 1], f32[w + 2], f32[w + 3], f32[w + 4]], f32[w + 5], u32[w + 6],
           u32[w + 7] ? [i32[w + 8], i32[w + 9], i32[w + 10], i32[w + 11]] : null);
         return false;
-      case OP.CREATE_SHADER: {
-        const nameBytes = u32[w + 4], srcBytes = u32[w + 5], base = (w + 6) * 4;
-        const name = this.str(u8, base, nameBytes), src = this.str(u8, base + ((nameBytes + 3) & ~3), srcBytes);
-        this.createShader(u32[w], u32[w + 1], u32[w + 2], u32[w + 3], name, src);
-        return false;
-      }
-      case OP.CREATE_DRAW_PIPELINE: this.createDrawPipeline(u32, i32, f32, w); return false;
+      case OP.CREATE_SHADER: case OP.CREATE_DRAW_PIPELINE: return false;   // made when first seen (run)
       case OP.CREATE_PASS_PIPELINE: this.createPassPipeline(u32, u8, w); return false;
       case OP.DRAW: if (this.skip.has('draw')) return false; this.draw(u32, f32, i32, u8, w); return false;
       case OP.DRAW_PASS: if (this.skip.has('pass')) return false; this.drawPass(u32, f32, i32, w); return false;
@@ -343,6 +326,7 @@ export class Executor {
           void this.dev.queue.onSubmittedWorkDone().finally(() => { this.framesInFlight--; });
           const ctl = this.ctl();
           Atomics.add(ctl.i32, CTL.presented, 1);
+          Atomics.notify(ctl.i32, CTL.presented);
           return true;
         }
         return false;
@@ -559,7 +543,7 @@ export class Executor {
       if (s?.stage === 1 && s.name?.includes(hash)) { again(); changed.add(id); }
     }
     for (const args of [...this.pipeArgs.values()]) {
-      if (changed.has(args[2])) this.createDrawPipeline(args, new Int32Array(args.buffer), new Float32Array(args.buffer), 0);
+      if (changed.has(args[2])) this.createDrawPipeline(args, 0);
     }
     return changed.size;
   }
@@ -567,12 +551,18 @@ export class Executor {
   private probed = new Map<number, () => void>();
   private pipeArgs = new Map<number, Uint32Array<ArrayBuffer>>();
 
+  private createShaderRecord(u32: Uint32Array, u8: Uint8Array, w: number) {
+    const nameBytes = u32[w + 4], srcBytes = u32[w + 5], base = (w + 6) * 4;
+    const name = this.str(u8, base, nameBytes), src = this.str(u8, base + ((nameBytes + 3) & ~3), srcBytes);
+    this.createShader(u32[w], u32[w + 1], u32[w + 2], u32[w + 3], name, src);
+  }
+
   private createShader(id: number, stage: number, layout: number, lang: number, name: string, src: string) {
     let code: string | null = lang === LANG_WGSL ? src : null;
     if (!code && layout === 0 && DRAW_PS[name]) code = DRAW_PS[name];
     if (!code) {
       this.warn(`shader:${name}`, `shader ${name} has no WGSL (skipped)`);
-      this.res.set(id, { module: null, name, stage, textures: [], dims: new Map(), outputs: [] } satisfies Shader);
+      this.res.set(id, { part: null, name, stage } satisfies Shader);
       return;
     }
     // ?probe=HASH:EXPRESSION: what a pixel shader writes, replaced (finding which value is wrong)
@@ -585,111 +575,21 @@ export class Executor {
     if (live) code = code.replace(/(@fragment[\s\S]*?xe_main\(\);)/, `$1 xe_oC[0] = ${live};`);
     // ?debug=1: the shaders' sources for the browser's console
     if (this.debug) ((window as unknown as { gameShaders: Map<string, string> }).gameShaders ??= new Map()).set(name, code);
-    const dims = new Map([...code.matchAll(/@group\(1\)\s*@binding\((\d+)\)\s*var\s+\w+\s*:\s*texture_(2d|3d|cube)</g)].map(m => [Number(m[1]), m[2] as TexDim]));
-    const textures = [...dims.keys()];
-    const outputs = stage === 1 ? [...code.matchAll(/@location\((\d+)\)\s*color/g)].map(m => Number(m[1])) : [];
-    if (stage === 1 && DRAW_PS[name]) outputs.push(0);
-    const module = this.dev.createShaderModule({ code, label: name });
-    module.getCompilationInfo().then(info => {
-      for (const m of info.messages) if (m.type === 'error') this.warn(`compile:${name}`, `${name}: ${m.lineNum}:${m.linePos} ${m.message}`);
-    });
-    this.res.set(id, { module, name, stage, textures, dims, outputs } satisfies Shader);
+    const part = this.pipelines.shader(stage, name, code);
+    if (stage === 1 && DRAW_PS[name] && !part.outputs.includes(0)) part.outputs.push(0);
+    this.res.set(id, { part, name, stage } satisfies Shader);
   }
 
-  private group1Layout(textures: number[], dims: Map<number, TexDim>): GPUBindGroupLayout {
-    const key = textures.map(n => `${n}:${dims.get(n)}`).join(',');
-    let l = this.group1Layouts.get(key);
-    if (!l) {
-      const both = GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT;
-      const entries: GPUBindGroupLayoutEntry[] = [];
-      for (const n of textures) {
-        entries.push({ binding: n, visibility: both, texture: { sampleType: 'float', viewDimension: dims.get(n) ?? '2d' } });
-        entries.push({ binding: 32 + n, visibility: both, sampler: { type: 'filtering' } });
-      }
-      l = this.dev.createBindGroupLayout({ entries, label: `group 1 [${key}]` });
-      this.group1Layouts.set(key, l);
-    }
-    return l;
-  }
-
-  private createDrawPipeline(u32: Uint32Array, i32: Int32Array, f32: Float32Array, w: number) {
+  private createDrawPipeline(u32: Uint32Array, w: number) {
     const id = u32[w], vs = this.res.get(u32[w + 1]) as Shader | undefined, ps = this.res.get(u32[w + 2]) as Shader | undefined;
-    const colorFormats = [u32[w + 4], u32[w + 5], u32[w + 6], u32[w + 7]], depthFormat = u32[w + 8], colorCount = u32[w + 9];
-    const blend = [u32[w + 10], u32[w + 11], u32[w + 12], u32[w + 13]], colorMask = u32[w + 14], depthControl = u32[w + 15];
-    const stencilMasks = u32[w + 16], depthBias = i32[w + 17], slopeBias = f32[w + 18];
-    const cull = u32[w + 19], topology = u32[w + 20], depthClip = u32[w + 21];
-    const textures = [...new Set([...(vs?.textures ?? []), ...(ps?.textures ?? [])])].sort((a, b) => a - b);
-    const dims = new Map([...(vs?.dims ?? []), ...(ps?.dims ?? [])]);
-    const group1 = this.group1Layout(textures, dims);
     if (this.debug) this.pipeArgs.set(id, new Uint32Array(u32.slice(w, w + 22)));
-    const entry: DrawPipe = { pipeline: null, group1, textures, dims, colorCount, colorFormats, depthFormat };
-    this.res.set(id, entry);
-    if (!vs?.module || (ps && !ps.module)) return;
-    const targets: (GPUColorTargetState | null)[] = [];
-    for (let i = 0; i < colorCount; i++) {
-      const fmt = colorFormats[i] ? renderTargetFormatOf(colorFormats[i], this.features) : null;
-      if (!fmt) { targets.push(null); continue; }
-      const c = blend[i];
-      const cs = c & 0x1F, co = (c >> 5) & 7, cd = (c >> 8) & 0x1F, as = (c >> 16) & 0x1F, ao = (c >> 21) & 7, ad = (c >> 24) & 0x1F;
-      const enabled = !(cs === 1 && cd === 0 && co === 0 && as === 1 && ad === 0 && ao === 0);
-      const writes = ps?.outputs.includes(i) ?? false;
-      targets.push({ format: fmt.format, writeMask: writes ? (colorMask >> (4 * i)) & 0xF : 0,
-        blend: enabled ? { color: { srcFactor: blendFactor(cs, false), dstFactor: blendFactor(cd, false), operation: BLEND_OP[co] ?? 'add' },
-          alpha: { srcFactor: blendFactor(as, true), dstFactor: blendFactor(ad, true), operation: BLEND_OP[ao] ?? 'add' } } : undefined });
-    }
-    let depthStencil: GPUDepthStencilState | undefined;
-    if (depthFormat) {
-      const fmt = formatOf(depthFormat, this.features)!;
-      const depthTest = (depthControl >> 1) & 1, depthWrite = (depthControl >> 2) & 1, stencilTest = depthControl & 1;
-      const face = (cmp: number, fail: number, pass: number, zfail: number): GPUStencilFaceState => stencilTest
-        ? { compare: COMPARE[cmp], failOp: STENCIL_OP[fail], passOp: STENCIL_OP[pass], depthFailOp: STENCIL_OP[zfail] }
-        : { compare: 'always', failOp: 'keep', passOp: 'keep', depthFailOp: 'keep' };
-      const front = face((depthControl >> 8) & 7, (depthControl >> 11) & 7, (depthControl >> 14) & 7, (depthControl >> 17) & 7);
-      const back = (depthControl >> 7) & 1 ? face((depthControl >> 20) & 7, (depthControl >> 23) & 7, (depthControl >> 26) & 7, (depthControl >> 29) & 7) : front;
-      depthStencil = { format: fmt.format, depthWriteEnabled: depthTest ? !!depthWrite : false,
-        depthCompare: depthTest ? COMPARE[(depthControl >> 4) & 7] : 'always',
-        ...(fmt.stencil ? { stencilFront: front, stencilBack: back, stencilReadMask: (stencilMasks >> 8) & 0xFF,
-          stencilWriteMask: stencilTest ? (stencilMasks >> 16) & 0xFF : 0 } : {}),
-        depthBias, depthBiasSlopeScale: slopeBias };
-    }
-    const strip = topology === 2 || topology === 4;
-    // No pixel shader: depth only. With colour targets bound (and nothing written to them), WebGPU
-    // still wants a fragment stage for them: an empty one, every write mask 0. With no attachment at
-    // all there is nothing to draw (the draw is skipped).
-    if (!depthStencil && !targets.some(t => t)) return;
-    let fragment: GPUFragmentState | undefined;
-    if (ps?.module) fragment = { module: ps.module, entryPoint: 'main', targets };
-    else if (targets.some(t => t)) {
-      this.emptyFs ??= this.dev.createShaderModule({ code: '@fragment fn main() {}', label: 'empty fragment' });
-      fragment = { module: this.emptyFs, entryPoint: 'main', targets: targets.map(t => t ? { ...t, writeMask: 0, blend: undefined } : null) };
-    }
-    try {
-      // Used at once; if the error scope then says it is invalid (a shader that doesn't compile) it is
-      // dropped, so it can cost one frame at most instead of invalidating every frame's command buffer.
-      // (Waiting for the scope before using it would be cleaner, but neither popErrorScope nor
-      // createRenderPipelineAsync settled on headless SwiftShader.)
-      const label = `${vs.name} + ${ps?.name ?? 'depth only'}`;
-      this.dev.pushErrorScope('validation');
-      const pipeline = this.dev.createRenderPipeline({
-        label,
-        layout: this.dev.createPipelineLayout({ bindGroupLayouts: [this.group0Layout, group1] }),
-        vertex: { module: vs.module, entryPoint: 'main' },
-        fragment,
-        primitive: { topology: TOPOLOGY[topology] ?? 'triangle-list', stripIndexFormat: strip ? 'uint32' : undefined,
-          cullMode: CULL[cull] ?? 'none', frontFace: 'cw',
-          unclippedDepth: !depthClip && this.features.has('depth-clip-control') ? true : undefined },
-        depthStencil,
-      });
-      entry.pipeline = pipeline;
-      this.dev.popErrorScope().then(err => {
-        if (!err) return;
-        entry.pipeline = null;
-        this.warn(`pipe:${label}`, `pipeline ${label} failed, its draws are skipped: ${err.message}`);
-      }, () => {});
-    } catch (e) {
-      this.warn(`pipe:${vs.name}:${ps?.name}`, `pipeline ${vs.name} + ${ps?.name}: ${String(e)}`);
-    }
+    if (!vs?.part || (ps && !ps.part)) { this.res.delete(id); return; }   // its draws are skipped
+    const pipe = this.pipelines.get(vs.part, ps?.part ?? null, Array.from(u32.subarray(w + 4, w + 4 + STATE_WORDS)), !this.probing);
+    this.res.set(id, pipe);
+    void pipe.pending?.then(() => this.pipelineReady());
   }
+  /** ?probe=, ?debug=1's probe(): changed shaders, not to be kept for the next game */
+  private get probing() { return this.debug || new URLSearchParams(location.search).has('probe'); }
 
   private sampler(bytes: Uint8Array): GPUSampler {
     const key = Array.from(bytes).join(',');

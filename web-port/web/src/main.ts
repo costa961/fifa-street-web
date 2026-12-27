@@ -1,6 +1,7 @@
 // The page: starts the game's workers on one shared memory, attaches the WebGPU executor, the sound
 // and the controllers when the game asks for them, and holds the start screen's settings.
 import { Executor } from './gpu/executor';
+import { Pipelines } from './gpu/pipelines';
 import { attachInput } from './input';
 import { setupControls } from './controls';
 import { Friend } from './friend';
@@ -82,7 +83,7 @@ showFps.checked = stored('showFps') === '1';
 showFps.onchange = () => store('showFps', showFps.checked ? '1' : '0');
 
 // ---- WebGPU ----
-async function gpu(): Promise<GPUDevice> {
+async function gpu(): Promise<{ device: GPUDevice; pipelines: Pipelines }> {
   if (!navigator.gpu) throw new Error('This browser has no WebGPU. Use a recent Chrome or Edge.');
   const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
   if (!adapter) throw new Error('No WebGPU adapter: the GPU is blocked or not supported.');
@@ -95,9 +96,19 @@ async function gpu(): Promise<GPUDevice> {
     maxInterStageShaderVariables: L.maxInterStageShaderVariables, maxSampledTexturesPerShaderStage: L.maxSampledTexturesPerShaderStage,
     maxSamplersPerShaderStage: L.maxSamplersPerShaderStage, maxBindingsPerBindGroup: L.maxBindingsPerBindGroup,
   } });
-  void device.lost.then(info => fail(`The GPU was lost: ${info.message}`));
-  return device;
+  const pipelines = new Pipelines(device, log, q.get('offscreen') === '1');
+  (window as unknown as { gamePipelines: Pipelines }).gamePipelines = pipelines;   // for the browser's console
+  void device.lost.then(info => {
+    pipelines.stop();
+    if (starting) fail(`The GPU was lost: ${info.message}`);
+    else early = null;
+  });
+  void pipelines.prepare();
+  return { device, pipelines };
 }
+/** Opened with the page, so that the pipelines compile while the player is on the start screen. */
+let early: ReturnType<typeof gpu> | null = navigator.gpu ? gpu() : null, starting = false;
+early?.catch(() => { early = null; });
 
 // ---- the game ----
 /** The module, kept in this browser until the server has another: too large for the browser's own cache. */
@@ -118,14 +129,18 @@ async function start(audio: AudioContext) {
   if (!crossOriginIsolated) throw new Error('The page must be served by tools/serve.mjs (cross-origin isolation is missing).');
   status('Loading the game (the first time takes longer)...');
   const sound = audio.createMediaStreamDestination();   // the friend's copy of the sound
-  const device = await gpu();
+  const { device, pipelines } = await (early ?? gpu());
+  starting = true;
   const context = canvas.getContext('webgpu') as GPUCanvasContext;
   const [mod, tree] = await Promise.all([WebAssembly.compileStreaming(gameModule()), loadTree()]);
   const memory = new WebAssembly.Memory({ initial: INITIAL_PAGES, maximum: MAX_PAGES, shared: true });
   const ctlBuf = new SharedArrayBuffer(C_INTS * 4), fdt = new SharedArrayBuffer(FD_MAX * FD_SZ);
   const ctl = new Int32Array(ctlBuf);
   ctl[C_TID] = 1;
-  const env: Record<string, string> = { FIFA_RESOLUTION: resolution.value, FIFA_AA: aa.value };
+  // The game's own limiter waits, at full speed, for 1/60 s since the last frame in a match (late by a little every
+  // time, so out of step with the vblank: 57 fps) and for 1/40 s in cutscenes, goals and replays. The vblank paces it
+  // at 60 already (native_libc_hooks.cpp).
+  const env: Record<string, string> = { FIFA_RESOLUTION: resolution.value, FIFA_AA: aa.value, REX_FRAME_LIMITER_MIN_HZ: '100' };
   for (const kv of q.getAll('env')) { const [k, ...v] = kv.split('='); env[k] = v.join('='); }
   const cfg: BootConfig = { args: ['fifastreet', `--user_language=${language.value}`, ...q.getAll('arg')], env };
 
@@ -154,7 +169,7 @@ async function start(audio: AudioContext) {
         case 'log': log(m.line); break;
         case 'gpu':
           try {
-            executor = new Executor({ device, context, canvas, memory, ctlPtr: m.ctl, log });
+            executor = new Executor({ device, pipelines, context, canvas, memory, ctlPtr: m.ctl, log });
             followCanvasSize(executor);
             friend.start(canvas, sound.stream);
             countFps(() => executor?.framesPresented ?? 0);
