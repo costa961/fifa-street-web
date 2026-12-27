@@ -35,7 +35,7 @@ Keyboard: WASD left stick, Enter or Space = A, K = B, J = X, I = Y, Esc = Start,
 On a laptop's integrated Radeon 860M at 1080p: 60 fps in menus, 55 to 60 in a match, goals and replays included
 (about 5 ms of GPU time per frame).
 
-Known problems: a few stops of 0.1 to 0.4 s while a match loads, longer when a scene needs pipelines that are not known yet (below); now and then the whole
+Known problems: a few stops of 0.1 to 0.4 s while a match loads, an object missing for a few frames when its pipeline is not known yet (below); now and then the whole
 crowd is black for a match; the game's own online modes are not connected (EA's servers are gone).
 
 ## Pipelines compiled ahead
@@ -45,6 +45,10 @@ and compiles them in the background from the start screen on (`web/src/gpu/pipel
 browser the server can have a list too: play every part of the game you care about, then, in the browser's console,
 `copy(JSON.stringify(gamePipelines.list()))`, and save it as `pipelines.json` beside the module (`/work/web` in the
 `fifastreet-work` volume; `deploy/build.sh` takes it from there). It holds the game's shaders: keep it to yourself, like the module.
+
+When one is in neither list, an object of the 3D scene is left out for the few frames its pipeline takes, and the
+picture goes on. Anything else (whole-picture effects, shirts, portraits) holds the picture until it is ready: the log
+then says `the picture waited`, and for which shaders.
 
 ## On a private server, and with a friend
 

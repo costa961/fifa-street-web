@@ -3,14 +3,15 @@
 // some 15 at once and stopped the picture for seconds. So what a game needs is remembered in this browser, and
 // compiled in the background from the start screen on; the server may have a list too (/pipelines.json,
 // ../../tools/serve.mjs), for the first game. A pipeline that is in neither is compiled in the background as well: the
-// executor holds the frames that need it, the page and the other pipelines go on.
+// executor leaves that object out of the scene until then, or holds the frames that can't do without it (canMiss).
 import { formatOf, renderTargetFormatOf } from './formats';
 
 export type TexDim = '2d' | '3d' | 'cube';
 export interface ShaderPart { module: GPUShaderModule; hash: string; name: string; textures: number[]; dims: Map<number, TexDim>; outputs: number[]; }
 /** WgDrawPipeline (webgpu_proto.h) from colorFormats to depthClip: what a pipeline is besides its shaders. */
 export const STATE_WORDS = 18;
-export interface DrawPipe { pipeline: GPURenderPipeline | null; pending: Promise<void> | null; group1: GPUBindGroupLayout; textures: number[]; dims: Map<number, TexDim>; }
+/** depthTested: against what is there already, not a clear. */
+export interface DrawPipe { label: string; depthTested: boolean; pipeline: GPURenderPipeline | null; pending: Promise<void> | null; group1: GPUBindGroupLayout; textures: number[]; dims: Map<number, TexDim>; }
 
 interface KeptShader { name: string; stage: number; code: string }
 interface KeptPipe { vs: string; ps: string; state: number[]; age: number }   // age: starts since it was last used
@@ -180,9 +181,10 @@ export class Pipelines {
   private make(vs: ShaderPart, ps: ShaderPart | null, state: number[], ahead: boolean): DrawPipe {
     const textures = [...new Set([...vs.textures, ...(ps?.textures ?? [])])].sort((a, b) => a - b);
     const dims = new Map([...vs.dims, ...(ps?.dims ?? [])]);
-    const entry: DrawPipe = { pipeline: null, pending: null, group1: this.group1Layout(textures, dims), textures, dims };
-    this.made.set(this.key(vs, ps, state), entry);
     const label = `${vs.name} + ${ps?.name ?? 'depth only'}`;
+    const depthControl = state[11], depthTested = !!(depthControl & 2) && ((depthControl >> 4) & 7) !== 7;
+    const entry: DrawPipe = { label, depthTested, pipeline: null, pending: null, group1: this.group1Layout(textures, dims), textures, dims };
+    this.made.set(this.key(vs, ps, state), entry);
     const failed = (e: unknown) => {
       // one made ahead is made again when the game asks for it
       if (ahead) this.made.delete(this.key(vs, ps, state));

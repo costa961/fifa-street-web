@@ -64,7 +64,7 @@ export class Executor {
   private samplers = new Map<string, GPUSampler>();
   private clearPipes = new Map<string, GPURenderPipeline>();
   private warned = new Set<string>();
-  private stats = { frames: 0, draws: 0, skipped: 0, passes: 0, errors: 0 };
+  private stats = { frames: 0, draws: 0, skipped: 0, early: 0, passes: 0, errors: 0 };
   private presentFormat: GPUTextureFormat;
   private running = true;
   private framesInFlight = 0;
@@ -146,7 +146,7 @@ export class Executor {
     requestAnimationFrame(frame);
     setInterval(() => {
       const s = this.stats;
-      this.log(`[webgpu] ${s.frames} frames, ${s.draws} draws (${s.skipped} skipped), ${s.passes} passes, ${s.errors} errors; ` +
+      this.log(`[webgpu] ${s.frames} frames, ${s.draws} draws (${s.skipped} skipped, ${s.early} before their pipeline was ready), ${s.passes} passes, ${s.errors} errors; ` +
         `${this.pipelines.stats.ahead} pipelines were ready, ${this.pipelines.stats.waited} not`);
     }, 5000);
   }
@@ -200,7 +200,9 @@ export class Executor {
     const write = Atomics.load(ctl.i32, CTL.writePos) >>> 0;
     let end = read, replayed = 0, held = false;
     // Shaders and pipelines are made as soon as their records are seen, all together (they compile in the
-    // background), and a batch with a pipeline that is still compiling waits, with all after it.
+    // background). A batch that draws with one still compiling waits, with all after it, unless the picture can
+    // do without that draw for a few frames (canMiss).
+    let missing = false;
     for (let p = read; p !== write;) {
       const a = ringAddr + (p & (ringSize - 1)), w = (a >> 2) + 2;
       const op = u32[a >> 2] & 0xFFFF, size = u32[(a >> 2) + 1];
@@ -210,7 +212,11 @@ export class Executor {
         if (op === OP.CREATE_SHADER) this.createShaderRecord(u32, u8, w);
         else if (op === OP.CREATE_DRAW_PIPELINE) this.createDrawPipeline(u32, w);
       }
-      if (op === OP.CREATE_DRAW_PIPELINE && (this.res.get(u32[w]) as DrawPipe | undefined)?.pending) held = true;
+      if (op === OP.DRAW && !held && (this.res.get(u32[w]) as DrawPipe | undefined)?.pending) {
+        if (this.canMiss(u32, i32, w)) missing = true;
+        else { held = true; this.heldBy ||= this.drawText(u32, i32, w); }
+      } else if (op === OP.READBACK && missing) held = true;   // the game reads what is drawn here
+      if (op === OP.SUBMIT || op === OP.PRESENT) missing = false;
       p = (p + size) >>> 0;
       if (!held && (op === OP.SUBMIT || op === OP.PRESENT)) end = p;
     }
@@ -241,12 +247,29 @@ export class Executor {
   flush() { if (this.running) this.run(0, true); }
   private flushWanted = false;
 
+  /** A draw the picture can do without while its pipeline compiles: an object of the scene or of a shadow map, tested
+   *  against the depth and drawn again in the next frame. Everything else waits: clears, effects of the whole picture,
+   *  the game's 2D, and what is drawn once and kept (shirts, names, the players' portraits). Those with depth are
+   *  square; the scene never is (a match draws it as two halves, 640x720). */
+  private canMiss(u32: Uint32Array, i32: Int32Array, w: number): boolean {
+    if (!u32[w + 6] || !(this.res.get(u32[w]) as DrawPipe).depthTested) return false;
+    // the scissor: the viewport is always the whole target
+    const width = i32[w + 15] - i32[w + 13], height = i32[w + 16] - i32[w + 14];
+    return u32[w + 5] === 0 || Math.abs(width - height) > 0.05 * height;
+  }
+
+  private drawText(u32: Uint32Array, i32: Int32Array, w: number): string {
+    return `${(this.res.get(u32[w]) as DrawPipe).label} in ${i32[w + 15] - i32[w + 13]}x${i32[w + 16] - i32[w + 14]}, ${u32[w + 5]} colours${u32[w + 6] ? ' and depth' : ''}`;
+  }
+
   /** The records up to here had their shaders and pipelines made (run). */
   private scanned = 0;
   private heldSince = 0;
+  private heldBy = '';     // the first draw it waited for (the log)
   private noteHold(held: boolean, now: number) {
     if (held === !!this.heldSince) return;
-    if (!held && now - this.heldSince > 50) this.log(`[webgpu] the picture waited ${(now - this.heldSince).toFixed(0)} ms for new pipelines`);
+    if (!held && now - this.heldSince > 50) this.log(`[webgpu] the picture waited ${(now - this.heldSince).toFixed(0)} ms for new pipelines${this.heldBy && `, first ${this.heldBy}`}`);
+    if (!held) this.heldBy = '';
     this.heldSince = held ? now : 0;
   }
   private pipelineReady() {
@@ -703,7 +726,7 @@ export class Executor {
   private draw(u32: Uint32Array, f32: Float32Array, i32: Int32Array, u8: Uint8Array, w: number) {
     this.stats.draws++;
     const pipe = this.res.get(u32[w]) as DrawPipe | undefined;
-    if (!pipe?.pipeline) { this.stats.skipped++; return; }
+    if (!pipe?.pipeline) { if (pipe?.pending) this.stats.early++; else this.stats.skipped++; return; }
     const colors = [u32[w + 1], u32[w + 2], u32[w + 3], u32[w + 4]], colorCount = u32[w + 5], depth = u32[w + 6];
     const textureCount = u32[w + 30], bw = w + 31;
     // Depth textures it samples: their r32float copies, made (outside the render pass) before it opens.
